@@ -641,7 +641,7 @@ function M.load_languages(items, on_update, force)
 
   local idx = 1
   local uv = vim.uv or vim.loop
-  local SLICE_BUDGET_MS = 6
+  local SLICE_BUDGET_NS = 5 * 1e6
 
   local function process_next()
     if idx > #queue then return end
@@ -696,13 +696,13 @@ function M.load_languages(items, on_update, force)
       end
 
       if on_update then on_update(item) end
-      vim.schedule(process_next)
+      vim.defer_fn(process_next, 5)
     end
 
-    -- Time-sliced traversal: yields back to the Neovim event loop every ~6ms
-    -- so even massive repositories never stutter scrolling or typing.
+    -- Time-sliced traversal using monotonic hrtime() + defer_fn(5) so Neovim
+    -- processes input, scrolling, and redraws smoothly between 5ms slices.
     local function step()
-      local deadline = uv.now() + SLICE_BUDGET_MS
+      local deadline = uv.hrtime() + SLICE_BUDGET_NS
       while #stack > 0 do
         local frame = stack[#stack]
         stack[#stack] = nil
@@ -749,8 +749,8 @@ function M.load_languages(items, on_update, force)
             end
           end
         end
-        if #stack > 0 and uv.now() >= deadline then
-          vim.schedule(step)
+        if #stack > 0 and uv.hrtime() >= deadline then
+          vim.defer_fn(step, 5)
           return
         end
       end
@@ -760,7 +760,7 @@ function M.load_languages(items, on_update, force)
     step()
   end
 
-  vim.schedule(process_next)
+  vim.defer_fn(process_next, 5)
 end
 
 function M.readme_path(dir)
@@ -945,6 +945,16 @@ function M.list(refresh)
     local fstat = vim.uv.fs_stat(path)
     local mt = fstat and fstat.mtime and fstat.mtime.sec or 0
     local pname = vim.fn.fnamemodify(path, ":t")
+    local cached_entry = disk_cache[np]
+    local warm_langs = nil
+    local search_str = pname .. " " .. path .. " " .. (ptype or "") .. (vol_info.volume_name and (" " .. vol_info.volume_name) or "")
+    if type(cached_entry) == "table" and type(cached_entry.languages) == "table" and #cached_entry.languages > 0 and cached_entry.mtime == mt then
+      warm_langs = cached_entry.languages
+      LANG_CACHE[path] = warm_langs
+      local lang_terms = {}
+      for _, l in ipairs(warm_langs) do lang_terms[#lang_terms + 1] = l.name:lower() end
+      search_str = search_str .. " " .. table.concat(lang_terms, " ")
+    end
 
     local p_item = {
       mine = mine,
@@ -962,7 +972,8 @@ function M.list(refresh)
       is_disconnected = false,
       volume_name = vol_info.volume_name,
       mount_point = vol_info.mount_point,
-      search = pname .. " " .. path .. " " .. (ptype or "") .. (vol_info.volume_name and (" " .. vol_info.volume_name) or ""),
+      languages = warm_langs,
+      search = search_str,
     }
     out[#out + 1] = p_item
     M.cache_project_metadata(p_item, true)
@@ -2426,7 +2437,7 @@ function M.calc_loc_async(item, on_done)
   LOC_INFLIGHT[path] = true
 
   local uv = vim.uv or vim.loop
-  local SLICE_BUDGET_MS = 6
+  local SLICE_BUDGET_NS = 5 * 1e6
   local total_lines = 0
   local file_count = 0
   local dir_stack = { { dir = path, depth = 0 } }
@@ -2447,10 +2458,10 @@ function M.calc_loc_async(item, on_done)
     end
   end
 
-  -- Time-sliced traversal & chunked line counting: yields every ~6ms so even
-  -- huge repositories never freeze the editor.
+  -- Time-sliced traversal & chunked line counting using monotonic hrtime() +
+  -- defer_fn(5) so Neovim stays responsive even on massive repositories.
   local function step()
-    local deadline = uv.now() + SLICE_BUDGET_MS
+    local deadline = uv.hrtime() + SLICE_BUDGET_NS
 
     while fq_idx <= fq_len or #dir_stack > 0 do
       if fq_idx <= fq_len then
@@ -2496,8 +2507,8 @@ function M.calc_loc_async(item, on_done)
         end
       end
 
-      if uv.now() >= deadline then
-        vim.schedule(step)
+      if uv.hrtime() >= deadline then
+        vim.defer_fn(step, 5)
         return
       end
     end
@@ -2505,7 +2516,7 @@ function M.calc_loc_async(item, on_done)
     finish()
   end
 
-  vim.defer_fn(step, 1)
+  vim.defer_fn(step, 5)
 end
 
 

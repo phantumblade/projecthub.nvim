@@ -1832,7 +1832,14 @@ render_inspector = function(st)
 
       local branch_str = (p.git and p.git.branch) and ("[" .. tostring(p.git.branch) .. "]") or "[main]"
       local git_num_commits = (p.git and p.git.commits) and tostring(p.git.commits) or "0"
-      local git_history_text = p.git and ((git_num_commits == "1") and i18n.t("commits_1", branch_str) or i18n.t("git_history_commits_branch", git_num_commits, branch_str)) or i18n.t("not_tracked")
+      local git_history_text
+      if not p.git then
+        git_history_text = "…"
+      elseif p.git.none then
+        git_history_text = i18n.t("not_tracked")
+      else
+        git_history_text = (git_num_commits == "1") and i18n.t("commits_1", branch_str) or i18n.t("git_history_commits_branch", git_num_commits, branch_str)
+      end
       add("   " .. ICON_GIT .. " " .. i18n.t("git_history", git_history_text), "ProjectsGitStaged")
       add("   " .. ICON_CLOCK .. " " .. i18n.t("last_modified", tostring(p.ago or i18n.t("unknown"))), "ProjectsMeta")
     end
@@ -4707,8 +4714,16 @@ function M.open()
   end, 3000)
 
   -- Caricamento Asincrono non bloccante 2 (O(N) Lazy): Percentuali dei Linguaggi
+  -- Accorpa i ridisegni a raffica (max 1 ogni 80ms) invece di riscrivere il
+  -- buffer 60+ volte di seguito.
+  local lang_redraw_pending = false
   P.load_languages(st.all, function()
-    if not closed then render_list(st) end
+    if closed or lang_redraw_pending then return end
+    lang_redraw_pending = true
+    vim.defer_fn(function()
+      lang_redraw_pending = false
+      if not closed then render_list(st) end
+    end, 80)
   end)
 
   M.active_st = st
@@ -4726,10 +4741,16 @@ function M.refresh()
   st.all = P.list(true)
   filter(st, true)
   P.load_git(st.all, function()
-    if not st.closed then render_list(st) end
+    if not st.closed then reapply(st) end
   end, true)
+  local lang_redraw_pending = false
   P.load_languages(st.all, function()
-    if not st.closed then render_list(st) end
+    if st.closed or lang_redraw_pending then return end
+    lang_redraw_pending = true
+    vim.defer_fn(function()
+      lang_redraw_pending = false
+      if not st.closed then render_list(st) end
+    end, 80)
   end, true)
   refresh(st)
 end
