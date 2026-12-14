@@ -47,14 +47,21 @@ local function candidates()
 end
 
 local function probe(candidate)
+  if candidate:sub(1, 1) == "/" or candidate:match("^%a:[/\\]") then
+    if not (vim.uv or vim.loop).fs_stat(candidate) then
+      return false, nil
+    end
+  end
   local ok, process = pcall(vim.system, { candidate, "--version" }, { text = true })
   if not ok then return false, tostring(process) end
-  local result = process:wait(2500)
+  local result = process:wait(1000)
   if result and result.code == 0 and tostring(result.stdout or ""):match("git version") then
     return true, nil
   end
-  local reason = result and (result.stderr or result.stdout) or "processo Git senza risposta"
-  return false, vim.trim(tostring(reason or ""))
+  local stderr = result and vim.trim(tostring(result.stderr or "")) or ""
+  local stdout = result and vim.trim(tostring(result.stdout or "")) or ""
+  local reason = (stderr ~= "" and stderr) or (stdout ~= "" and stdout) or "processo Git senza risposta"
+  return false, reason
 end
 
 --- Restituisce un eseguibile Git che e' stato realmente avviato con successo.
@@ -68,16 +75,17 @@ function M.executable(force)
   if not force and cached_error and (now - last_check) < NEGATIVE_CACHE_MS then return nil end
 
   cached_executable, cached_error = nil, nil
-  last_check = now
   local errors = {}
   for _, candidate in ipairs(candidates()) do
     local ok, err = probe(candidate)
     if ok then
       cached_executable = candidate
+      last_check = now_ms()
       return candidate
     end
     if err and err ~= "" then errors[#errors + 1] = err end
   end
+  last_check = now_ms()
   cached_error = table.concat(errors, "\n")
   return nil
 end

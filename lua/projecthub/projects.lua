@@ -63,12 +63,25 @@ function M.normalize_path(path)
   return (expanded:gsub("//+", "/"):gsub("(.)/$", "%1"))
 end
 
+local PROJECTS_CACHE_MEM = nil
+local projects_cache_save_pending = false
+
 local function load_projects_cache()
-  if vim.fn.filereadable(PROJECTS_CACHE_FILE) == 0 then return {} end
+  if PROJECTS_CACHE_MEM ~= nil then return PROJECTS_CACHE_MEM end
+  if vim.fn.filereadable(PROJECTS_CACHE_FILE) == 0 then
+    PROJECTS_CACHE_MEM = {}
+    return PROJECTS_CACHE_MEM
+  end
   local ok, lines = pcall(vim.fn.readfile, PROJECTS_CACHE_FILE)
-  if not ok or not lines or #lines == 0 then return {} end
+  if not ok or not lines or #lines == 0 then
+    PROJECTS_CACHE_MEM = {}
+    return PROJECTS_CACHE_MEM
+  end
   local ok_json, data = pcall(vim.json.decode, table.concat(lines, "\n"))
-  if not (ok_json and type(data) == "table") then return {} end
+  if not (ok_json and type(data) == "table") then
+    PROJECTS_CACHE_MEM = {}
+    return PROJECTS_CACHE_MEM
+  end
 
   -- Le chiavi scritte da versioni precedenti possono essere in forma non
   -- canonica: si riconducono qui, cosi' i doppioni collassano invece di
@@ -80,18 +93,28 @@ local function load_projects_cache()
       clean[nk] = v
     end
   end
-  return clean
+  PROJECTS_CACHE_MEM = clean
+  return PROJECTS_CACHE_MEM
 end
 
-local function save_projects_cache(cache_data)
-  if not cache_data or type(cache_data) ~= "table" then return end
-  local ok_json, encoded = pcall(vim.json.encode, cache_data)
+local function flush_projects_cache()
+  if not PROJECTS_CACHE_MEM or type(PROJECTS_CACHE_MEM) ~= "table" then return end
+  local ok_json, encoded = pcall(vim.json.encode, PROJECTS_CACHE_MEM)
   if ok_json and encoded then
     pcall(vim.fn.writefile, { encoded }, PROJECTS_CACHE_FILE)
   end
 end
 
-function M.cache_project_metadata(p)
+local function schedule_projects_cache_save()
+  if projects_cache_save_pending then return end
+  projects_cache_save_pending = true
+  vim.defer_fn(function()
+    projects_cache_save_pending = false
+    flush_projects_cache()
+  end, 300)
+end
+
+function M.cache_project_metadata(p, defer_flush)
   if not p or not p.path or p.path == "" or p.is_missing then return end
   local c_data = load_projects_cache()
   local norm = M.normalize_path(p.path)
@@ -120,7 +143,9 @@ function M.cache_project_metadata(p)
     mine = keep(p.mine, prev.mine),
     owner = keep(p.owner, prev.owner),
   }
-  save_projects_cache(c_data)
+  if defer_flush ~= true then
+    schedule_projects_cache_save()
+  end
 end
 
 function M.get_volume_info(path)
@@ -303,7 +328,11 @@ function M.add_custom_extra(path)
     end
   end
   if not already_extra then extras[#extras + 1] = clean_p end
-  local ok_write, result = pcall(vim.fn.writefile, { vim.json.encode(extras) }, CUSTOM_PROJECTS_FILE)
+  local ok_enc, encoded = pcall(vim.json.encode, extras)
+  local ok_write, result = false, -1
+  if ok_enc and encoded then
+    ok_write, result = pcall(vim.fn.writefile, { encoded }, CUSTOM_PROJECTS_FILE)
+  end
   local ok = ok_write and result == 0
   cache = nil
 
@@ -317,15 +346,18 @@ end
 
 function M.remove_custom_extra(path)
   if not path or path == "" then return end
-  path = M.normalize_path(path)
+  local target_key = norm_path(path)
   local extras = M.get_custom_extras()
   local new_list = {}
   for _, p in ipairs(extras) do
-    if p ~= path then
+    if norm_path(p) ~= target_key then
       new_list[#new_list + 1] = p
     end
   end
-  pcall(vim.fn.writefile, { vim.json.encode(new_list) }, CUSTOM_PROJECTS_FILE)
+  local ok_enc, encoded = pcall(vim.json.encode, new_list)
+  if ok_enc and encoded then
+    pcall(vim.fn.writefile, { encoded }, CUSTOM_PROJECTS_FILE)
+  end
   cache = nil
 end
 
@@ -340,6 +372,12 @@ function M.untrack_project(path)
   if not set_hidden(path, true) then return false end
   M.remove_custom_extra(path)
   M.remove_recent(path)
+  local c_data = load_projects_cache()
+  if c_data[path] ~= nil then
+    c_data[path] = nil
+    schedule_projects_cache_save()
+  end
+  if M.clear_commit_cache then M.clear_commit_cache(path) end
   cache = nil
   return true
 end
@@ -354,26 +392,33 @@ end
 
 function M.add_recent(path)
   path = M.normalize_path(path)
+  local target_key = norm_path(path)
   local recents = M.get_recents()
   local new_list = { path }
   for _, p in ipairs(recents) do
-    if p ~= path and #new_list < 4 then
-      new_list[#new_list + 1] = p
+    if norm_path(p) ~= target_key and #new_list < 4 then
+      new_list[#new_list + 1] = M.normalize_path(p)
     end
   end
-  pcall(vim.fn.writefile, { vim.json.encode(new_list) }, RECENTS_FILE)
+  local ok_enc, encoded = pcall(vim.json.encode, new_list)
+  if ok_enc and encoded then
+    pcall(vim.fn.writefile, { encoded }, RECENTS_FILE)
+  end
 end
 
 function M.remove_recent(path)
-  path = M.normalize_path(path)
+  local target_key = norm_path(path)
   local recents = M.get_recents()
   local new_list = {}
   for _, p in ipairs(recents) do
-    if p ~= path then
+    if norm_path(p) ~= target_key then
       new_list[#new_list + 1] = p
     end
   end
-  pcall(vim.fn.writefile, { vim.json.encode(new_list) }, RECENTS_FILE)
+  local ok_enc, encoded = pcall(vim.json.encode, new_list)
+  if ok_enc and encoded then
+    pcall(vim.fn.writefile, { encoded }, RECENTS_FILE)
+  end
   cache = nil
 end
 
@@ -515,7 +560,7 @@ end
 ---@return string|nil
 function M.git_root(path)
   if not path or path == "" then return nil end
-  if vim.fn.isdirectory(path .. "/.git") == 1 then return path end
+  if vim.uv.fs_stat(path .. "/.git") ~= nil then return path end
   local ok, handle = pcall(vim.uv.fs_scandir, path)
   if not ok or not handle then return nil end
   local trovata = nil
@@ -524,7 +569,7 @@ function M.git_root(path)
     if not name then break end
     if t == "directory" and not name:match("^%.") and not M.is_ignored(name) then
       local sotto = path .. "/" .. name
-      if vim.fn.isdirectory(sotto .. "/.git") == 1 then
+      if vim.uv.fs_stat(sotto .. "/.git") ~= nil then
         if trovata then return nil end
         trovata = sotto
       end
@@ -595,89 +640,124 @@ function M.load_languages(items, on_update, force)
   end
 
   local idx = 1
+  local uv = vim.uv or vim.loop
+  local SLICE_BUDGET_MS = 6
+
   local function process_next()
     if idx > #queue then return end
 
     local item = queue[idx]
     idx = idx + 1
 
-    local stats = {}
+    local stats = {} -- name -> { sz = number, hl = string }
     local total_code_bytes = 0
     local md_bytes = 0
+    local stack = { { dir = item.path, depth = 0 } }
+    local scan_failed, scan_err = false, nil
 
-    -- Stesso tetto alla profondita' del conteggio righe: un albero patologico
-    -- non deve poter esaurire lo stack.
-    local function scan(dir, depth)
-      if depth > MAX_SCAN_DEPTH then return end
-      local ok, handle = pcall(vim.uv.fs_scandir, dir)
-      if not ok or not handle then return end
-      while true do
-        local name, t = vim.uv.fs_scandir_next(handle)
-        if not name then break end
-        if not M.is_ignored(name) then
-          local full = dir .. "/" .. name
-          if t == "file" then
-            local ext = name:match("%.([^%.]+)$")
-            if ext then
-              ext = ext:lower()
-              local info = LANG_MAP[ext]
-              local fstat = vim.uv.fs_stat(full)
-              local sz = fstat and fstat.size or 0
-              if sz > 0 then
-                if info then
-                  stats[info.name] = (stats[info.name] or 0) + sz
-                  total_code_bytes = total_code_bytes + sz
-                elseif ext == "md" or ext == "markdown" then
-                  md_bytes = md_bytes + sz
+    local function finalize_item()
+      if scan_failed then
+        report_scan_failure("linguaggi", item.path, false, scan_err)
+      end
+
+      local list = {}
+      if total_code_bytes > 0 then
+        for name, entry in pairs(stats) do
+          local p_exact = (entry.sz / total_code_bytes) * 100
+          if p_exact >= 0.5 then
+            list[#list + 1] = {
+              name = name,
+              pct = math.max(1, math.floor(p_exact + 0.5)),
+              sz = entry.sz,
+              hl = entry.hl,
+            }
+          end
+        end
+        table.sort(list, function(a, b) return a.sz > b.sz end)
+
+        if #list > 0 then
+          local current_sum = 0
+          for _, l in ipairs(list) do current_sum = current_sum + l.pct end
+          if current_sum ~= 100 then
+            list[1].pct = list[1].pct + (100 - current_sum)
+          end
+        end
+      elseif md_bytes > 0 then
+        list = { { name = "Markdown", pct = 100, sz = md_bytes, hl = "ProjectsLangMarkdown" } }
+      end
+
+      local search_terms = {}
+      for _, l in ipairs(list) do search_terms[#search_terms + 1] = l.name:lower() end
+      item.languages = list
+      LANG_CACHE[item.path] = list
+      if #list > 0 then M.cache_project_metadata(item) end
+      if #search_terms > 0 then
+        item.search = item.search .. " " .. table.concat(search_terms, " ")
+      end
+
+      if on_update then on_update(item) end
+      vim.schedule(process_next)
+    end
+
+    -- Time-sliced traversal: yields back to the Neovim event loop every ~6ms
+    -- so even massive repositories never stutter scrolling or typing.
+    local function step()
+      local deadline = uv.now() + SLICE_BUDGET_MS
+      while #stack > 0 do
+        local frame = stack[#stack]
+        stack[#stack] = nil
+        if frame.depth <= MAX_SCAN_DEPTH then
+          local ok, handle = pcall(uv.fs_scandir, frame.dir)
+          if ok and handle then
+            local ok_loop, err_loop = pcall(function()
+              while true do
+                local name, t = uv.fs_scandir_next(handle)
+                if not name then break end
+                if not M.is_ignored(name) then
+                  if t == "file" then
+                    local ext = name:match("%.([^%.]+)$")
+                    if ext then
+                      ext = ext:lower()
+                      local info = LANG_MAP[ext]
+                      local is_md = (not info) and (ext == "md" or ext == "markdown")
+                      if info or is_md then
+                        local fstat = uv.fs_stat(frame.dir .. "/" .. name)
+                        local sz = fstat and fstat.size or 0
+                        if sz > 0 then
+                          if info then
+                            local entry = stats[info.name]
+                            if entry then
+                              entry.sz = entry.sz + sz
+                            else
+                              stats[info.name] = { sz = sz, hl = info.hl }
+                            end
+                            total_code_bytes = total_code_bytes + sz
+                          else
+                            md_bytes = md_bytes + sz
+                          end
+                        end
+                      end
+                    end
+                  elseif t == "directory" then
+                    stack[#stack + 1] = { dir = frame.dir .. "/" .. name, depth = frame.depth + 1 }
+                  end
                 end
               end
+            end)
+            if not ok_loop then
+              scan_failed, scan_err = true, err_loop
             end
-          elseif t == "directory" then
-            scan(full, depth + 1)
           end
         end
-      end
-    end
-
-    local ok_scan, err_scan = pcall(scan, item.path, 0)
-    report_scan_failure("linguaggi", item.path, ok_scan, err_scan)
-
-    local list = {}
-    if total_code_bytes > 0 then
-      for name, sz in pairs(stats) do
-        local p_exact = (sz / total_code_bytes) * 100
-        if p_exact >= 0.5 then
-          local hl = "ProjectsMeta"
-          for _, info in pairs(LANG_MAP) do
-            if info.name == name then hl = info.hl; break end
-          end
-          list[#list + 1] = { name = name, pct = math.max(1, math.floor(p_exact + 0.5)), sz = sz, hl = hl }
+        if #stack > 0 and uv.now() >= deadline then
+          vim.schedule(step)
+          return
         end
       end
-      table.sort(list, function(a, b) return a.sz > b.sz end)
-
-      if #list > 0 then
-        local current_sum = 0
-        for _, l in ipairs(list) do current_sum = current_sum + l.pct end
-        if current_sum ~= 100 then
-          list[1].pct = list[1].pct + (100 - current_sum)
-        end
-      end
-    elseif md_bytes > 0 then
-      list = { { name = "Markdown", pct = 100, sz = md_bytes, hl = "ProjectsLangMarkdown" } }
+      finalize_item()
     end
 
-    local search_terms = {}
-    for _, l in ipairs(list) do search_terms[#search_terms + 1] = l.name:lower() end
-    item.languages = list
-    LANG_CACHE[item.path] = list
-    -- Solo se si e' trovato qualcosa: un elenco vuoto e' quasi sempre il segno
-    -- che la cartella non era raggiungibile, e non vale la pena ricordarlo.
-    if #list > 0 then M.cache_project_metadata(item) end
-    item.search = item.search .. " " .. table.concat(search_terms, " ")
-
-    if on_update then on_update(item) end
-    vim.schedule(process_next)
+    step()
   end
 
   vim.schedule(process_next)
@@ -737,7 +817,7 @@ local function project_type(dir)
   local handle = vim.uv.fs_scandir(dir)
   if handle then
     while true do
-      local name, type = vim.uv.fs_scandir_next(handle)
+      local name = vim.uv.fs_scandir_next(handle)
       if not name then break end
       if name:match("%.xcodeproj$") or name:match("%.xcworkspace$") then
         return "iOS"
@@ -750,19 +830,13 @@ local function project_type(dir)
   return nil
 end
 
-local function mtime(dir)
-  local st = vim.uv.fs_stat(dir)
-  return st and st.mtime.sec or 0
-end
-
-local function ago(dir)
-  local st = vim.uv.fs_stat(dir)
-  if not st then return nil end
+local function format_ago_from_mtime(mtime_sec)
+  if not mtime_sec then return nil end
   local i18n = require("projecthub.i18n")
-  local d = math.floor((os.time() - st.mtime.sec) / 86400)
+  local d = math.floor((os.time() - mtime_sec) / 86400)
   if d <= 0 then return i18n.t("today") end
   if d == 1 then return i18n.t("yesterday") end
-  if d < 30 then return (d == 1) and i18n.t("day_ago") or i18n.t("days_ago", d) end
+  if d < 30 then return i18n.t("days_ago", d) end
   if d < 365 then
     local m = math.floor(d / 30)
     if m <= 1 then return i18n.t("month_ago") end
@@ -818,9 +892,9 @@ function M.sort(list)
   return list
 end
 
-function M.paths()
+function M.paths(hidden_set, custom_extras)
   local seen, out = {}, {}
-  local hidden = hidden_lookup()
+  local hidden = hidden_set or hidden_lookup()
   local function add(path)
     path = M.normalize_path(path)
     if seen[path] or hidden[norm_path(path)] or vim.fn.isdirectory(path) == 0 then return end
@@ -831,65 +905,72 @@ function M.paths()
   for _, root in ipairs(M.roots) do
     local dir, depth = vim.fn.expand(root[1]), root[2] or 1
     if vim.fn.isdirectory(dir) == 1 then
-      for name, type in vim.fs.dir(dir, { depth = depth, skip = function(d) return not M.is_ignored(d) end }) do
+      for name, entry_type in vim.fs.dir(dir, { depth = depth, skip = function(d) return not M.is_ignored(d) end }) do
         local parts = vim.split(name, "/")
-        if type == "directory" and #parts == depth and not M.is_ignored(parts[#parts]) then
+        if entry_type == "directory" and #parts == depth and not M.is_ignored(parts[#parts]) then
           add(dir .. "/" .. name)
         end
       end
     end
   end
   for _, p in ipairs(M.extra) do add(p) end
-  for _, p in ipairs(M.get_custom_extras()) do add(p) end
+  for _, p in ipairs(custom_extras or M.get_custom_extras()) do add(p) end
   return out
 end
 
 function M.list(refresh)
   if cache and not refresh then return cache end
   local home = vim.fn.expand("~")
+  local home_pat = "^" .. vim.pesc(home)
   local recents = M.get_recents()
   local recents_map = {}
   for idx, p in ipairs(recents) do
-    recents_map[p] = idx
+    local np = M.normalize_path(p)
+    if not recents_map[np] then recents_map[np] = idx end
   end
 
   local seen = {}
   local out = {}
   local disk_cache = load_projects_cache()
   local hidden = hidden_lookup()
+  local custom_extras = M.get_custom_extras()
 
-  for _, path in ipairs(M.paths()) do
-    local norm_path = M.normalize_path(path)
-    seen[norm_path] = true
+  for _, path in ipairs(M.paths(hidden, custom_extras)) do
+    local np = M.normalize_path(path)
+    seen[np] = true
     local mine, owner = is_mine(path)
     local ptype = project_type(path)
-    local recent_rank = recents_map[norm_path]
+    local recent_rank = recents_map[np]
     local vol_info = M.get_volume_info(path)
+    local fstat = vim.uv.fs_stat(path)
+    local mt = fstat and fstat.mtime and fstat.mtime.sec or 0
+    local pname = vim.fn.fnamemodify(path, ":t")
 
     local p_item = {
       mine = mine,
       owner = owner,
       path = path,
-      name = vim.fn.fnamemodify(path, ":t"),
-      dir = vim.fn.fnamemodify(path, ":h"):gsub("^" .. vim.pesc(home), "~"),
+      name = pname,
+      dir = vim.fn.fnamemodify(path, ":h"):gsub(home_pat, "~"),
       desc = readme_desc(path),
       type = ptype,
-      ago = ago(path),
-      mtime = mtime(path),
+      ago = fstat and format_ago_from_mtime(mt) or nil,
+      mtime = mt,
       recent_rank = recent_rank,
       is_missing = false,
       is_external = vol_info.is_external,
       is_disconnected = false,
       volume_name = vol_info.volume_name,
       mount_point = vol_info.mount_point,
-      search = vim.fn.fnamemodify(path, ":t") .. " " .. path .. " " .. (ptype or "") .. (vol_info.volume_name and (" " .. vol_info.volume_name) or ""),
+      search = pname .. " " .. path .. " " .. (ptype or "") .. (vol_info.volume_name and (" " .. vol_info.volume_name) or ""),
     }
     out[#out + 1] = p_item
-    M.cache_project_metadata(p_item)
+    M.cache_project_metadata(p_item, true)
   end
+  schedule_projects_cache_save()
 
   local missing_candidates = {}
-  for _, p in ipairs(M.get_custom_extras()) do
+  for _, p in ipairs(custom_extras) do
     missing_candidates[M.normalize_path(p)] = true
   end
   for _, p in ipairs(M.extra) do
@@ -902,6 +983,7 @@ function M.list(refresh)
     missing_candidates[norm] = true
   end
 
+  local i18n = require("projecthub.i18n")
   for candidate_path, _ in pairs(missing_candidates) do
     if not hidden[norm_path(candidate_path)] and not seen[candidate_path] and vim.fn.isdirectory(candidate_path) == 0 then
       seen[candidate_path] = true
@@ -912,8 +994,8 @@ function M.list(refresh)
         local v_name = vol_info.volume_name or cached.volume_name or "SSD"
         local p_name = cached.name or vim.fn.fnamemodify(candidate_path, ":t")
         local p_type = cached.type or "SSD"
-        local p_desc = cached.desc or (require("projecthub.i18n").t("external_box_line1") .. " " .. v_name)
-        local p_dir = cached.dir or vim.fn.fnamemodify(candidate_path, ":h"):gsub("^" .. vim.pesc(home), "~")
+        local p_desc = cached.desc or (i18n.t("external_box_line1") .. " " .. v_name)
+        local p_dir = cached.dir or vim.fn.fnamemodify(candidate_path, ":h"):gsub(home_pat, "~")
 
         out[#out + 1] = {
           mine = (cached.mine ~= nil) and cached.mine or true,
@@ -923,33 +1005,34 @@ function M.list(refresh)
           dir = p_dir,
           desc = p_desc,
           type = p_type,
-          ago = cached.ago or require("projecthub.i18n").t("unknown"),
+          ago = cached.ago or i18n.t("unknown"),
           mtime = cached.mtime or 0,
-          recent_rank = recents_map[candidate_path] or 999,
+          recent_rank = recents_map[candidate_path],
           is_missing = false,
           is_external = true,
           is_disconnected = true,
           volume_name = v_name,
           mount_point = vol_info.mount_point or cached.mount_point,
           languages = cached.languages,
-          search = p_name .. " " .. candidate_path .. " " .. v_name .. " " .. require("projecthub.i18n").t("external_search_terms"),
+          search = p_name .. " " .. candidate_path .. " " .. v_name .. " " .. i18n.t("external_search_terms"),
         }
       else
+        local pname = vim.fn.fnamemodify(candidate_path, ":t")
         out[#out + 1] = {
           mine = true,
           owner = nil,
           path = candidate_path,
-          name = vim.fn.fnamemodify(candidate_path, ":t"),
-          dir = vim.fn.fnamemodify(candidate_path, ":h"):gsub("^" .. vim.pesc(home), "~"),
-          desc = require("projecthub.i18n").t("missing_desc"),
-          type = require("projecthub.i18n").t("missing_type"),
-          ago = require("projecthub.i18n").t("unknown"),
+          name = pname,
+          dir = vim.fn.fnamemodify(candidate_path, ":h"):gsub(home_pat, "~"),
+          desc = i18n.t("missing_desc"),
+          type = i18n.t("missing_type"),
+          ago = i18n.t("unknown"),
           mtime = 0,
-          recent_rank = recents_map[candidate_path] or 999,
+          recent_rank = recents_map[candidate_path],
           is_missing = true,
           is_external = false,
           is_disconnected = false,
-          search = vim.fn.fnamemodify(candidate_path, ":t") .. " " .. candidate_path .. " " .. require("projecthub.i18n").t("missing_search_terms"),
+          search = pname .. " " .. candidate_path .. " " .. i18n.t("missing_search_terms"),
         }
       end
     end
@@ -1010,9 +1093,7 @@ function M.load_git(items, on_done, force)
     -- il contatore veniva decrementato solo in fondo alla catena, quindi se
     -- `git status` usciva con codice 0 ma senza output la catena non partiva
     -- e la coda restava bloccata per sempre, senza errore.
-    local function finish(item, g, auths)
-      if item.git_done then return end
-      item.git_done = true
+    local function finish_batch_item(item, g, auths)
       if g then
         g.dirty = (g.modified + g.staged + g.untracked + g.conflicts) > 0
         item.git = g
@@ -1029,10 +1110,15 @@ function M.load_git(items, on_done, force)
 
     for j = 0, batch_n - 1 do
       local item = queue[i + j]
-      item.git_done = nil
+      local job_done = false
+      local function finish(g, auths)
+        if job_done then return end
+        job_done = true
+        finish_batch_item(item, g, auths)
+      end
       local repo = M.git_root(item.path)
       if not repo then
-        finish(item, nil, nil)
+        finish(nil, nil)
       else
         local q = vim.fn.shellescape(repo)
         local script = table.concat({
@@ -1051,7 +1137,7 @@ function M.load_git(items, on_done, force)
         }, "; ")
 
         local out = {}
-        vim.fn.jobstart({ "sh", "-c", script }, {
+        local jid = vim.fn.jobstart({ "sh", "-c", script }, {
           stdout_buffered = true,
           on_stdout = function(_, data)
             if data then out = data end
@@ -1094,9 +1180,12 @@ function M.load_git(items, on_done, force)
                 end
               end
             end
-            finish(item, g, auths)
+            finish(g, auths)
           end,
         })
+        if not jid or jid <= 0 then
+          finish(nil, nil)
+        end
       end
     end
   end
@@ -1105,13 +1194,22 @@ function M.load_git(items, on_done, force)
 end
 
 local NOTES_FILE = DATA_DIR .. "/notes.json"
+local NOTES_CACHE = nil
 
 function M.get_notes()
-  if vim.fn.filereadable(NOTES_FILE) == 0 then return {} end
+  if NOTES_CACHE ~= nil then return NOTES_CACHE end
+  if vim.fn.filereadable(NOTES_FILE) == 0 then
+    NOTES_CACHE = {}
+    return NOTES_CACHE
+  end
   local ok, lines = pcall(vim.fn.readfile, NOTES_FILE)
-  if not ok or not lines or #lines == 0 then return {} end
+  if not ok or not lines or #lines == 0 then
+    NOTES_CACHE = {}
+    return NOTES_CACHE
+  end
   local ok_json, data = pcall(vim.json.decode, table.concat(lines, "\n"))
-  return (ok_json and type(data) == "table") and data or {}
+  NOTES_CACHE = (ok_json and type(data) == "table") and data or {}
+  return NOTES_CACHE
 end
 
 function M.get_note(path)
@@ -1124,7 +1222,10 @@ function M.save_note(path, text)
   path = M.normalize_path(path)
   local notes = M.get_notes()
   notes[path] = text
-  pcall(vim.fn.writefile, { vim.json.encode(notes) }, NOTES_FILE)
+  local ok_enc, encoded = pcall(vim.json.encode, notes)
+  if ok_enc and encoded then
+    pcall(vim.fn.writefile, { encoded }, NOTES_FILE)
+  end
 end
 
 local GH_META_FILE = DATA_DIR .. "/github_meta.json"
@@ -1156,8 +1257,13 @@ local function save_gh_cache_to_disk()
         to_save[k] = v
       end
     end
-    local encoded = (next(to_save) == nil) and "{}" or vim.json.encode(to_save)
-    pcall(vim.fn.writefile, { encoded }, GH_META_FILE)
+    local ok_enc, encoded = true, "{}"
+    if next(to_save) ~= nil then
+      ok_enc, encoded = pcall(vim.json.encode, to_save)
+    end
+    if ok_enc and encoded then
+      pcall(vim.fn.writefile, { encoded }, GH_META_FILE)
+    end
   end, 400)
 end
 
@@ -1174,8 +1280,9 @@ local LOCAL_GIT_NAME = nil
 
 function M.clear_commit_cache(path)
   if path then
+    local prefix = path .. ":"
     for k, _ in pairs(COMMIT_CACHE) do
-      if k:sub(1, #path) == path then
+      if k:sub(1, #prefix) == prefix then
         COMMIT_CACHE[k] = nil
       end
     end
@@ -1184,10 +1291,6 @@ function M.clear_commit_cache(path)
     COMMIT_CACHE = {}
     AUTHORS_CACHE = {}
   end
-end
-
-function M.has_commit_cache(key)
-  return COMMIT_CACHE[key] ~= nil
 end
 
 ------------------------------------------------------- autori non umani
@@ -1216,15 +1319,38 @@ local BOT_TOKENS = {
   githubactions = true, precommitci = true,
 }
 
+local bots_cache_ref = nil
+local bots_cache_ai_n = -1
+local bots_cache_bot_n = -1
+local ai_extra_cache = {}
+local bot_extra_cache = {}
+
+local function get_extra_bot_sets()
+  local extra = config.options.bots
+  local ai_list = extra and extra.ai or nil
+  local bot_list = extra and extra.bot or nil
+  local ai_n = ai_list and #ai_list or 0
+  local bot_n = bot_list and #bot_list or 0
+  if extra == bots_cache_ref and ai_n == bots_cache_ai_n and bot_n == bots_cache_bot_n then
+    return ai_extra_cache, bot_extra_cache
+  end
+  bots_cache_ref, bots_cache_ai_n, bots_cache_bot_n = extra, ai_n, bot_n
+  ai_extra_cache, bot_extra_cache = {}, {}
+  if ai_list then
+    for _, w in ipairs(ai_list) do ai_extra_cache[tostring(w):lower()] = true end
+  end
+  if bot_list then
+    for _, w in ipairs(bot_list) do bot_extra_cache[tostring(w):lower()] = true end
+  end
+  return ai_extra_cache, bot_extra_cache
+end
+
 --- @return string|nil "ai", "bot", oppure nil per una persona
 function M.classify_author(name)
   local raw = tostring(name or "")
   if raw == "" then return nil end
 
-  local extra = config.options.bots or {}
-  local ai_extra, bot_extra = {}, {}
-  for _, w in ipairs(extra.ai or {}) do ai_extra[tostring(w):lower()] = true end
-  for _, w in ipairs(extra.bot or {}) do bot_extra[tostring(w):lower()] = true end
+  local ai_extra, bot_extra = get_extra_bot_sets()
 
   -- "github-actions[bot]" -> github, actions, bot
   local tokens = {}
@@ -1233,17 +1359,24 @@ function M.classify_author(name)
   end
 
   local is_bot = false
-  local function look(word)
-    if AI_TOKENS[word] or ai_extra[word] then return "ai" end
-    if BOT_TOKENS[word] or bot_extra[word] then is_bot = true end
-  end
+  for i = 1, #tokens do
+    local t1 = tokens[i]
+    if AI_TOKENS[t1] or ai_extra[t1] then return "ai" end
+    if BOT_TOKENS[t1] or bot_extra[t1] then is_bot = true end
 
-  for i, token in ipairs(tokens) do
-    if look(token) == "ai" then return "ai" end
-    -- Anche la coppia adiacente, perche' diversi nomi arrivano gia' spezzati
-    -- dal separatore: "pre-commit ci" o "semantic-release-bot" vanno letti
-    -- come un termine solo, non come parole sciolte.
-    if tokens[i + 1] and look(token .. tokens[i + 1]) == "ai" then return "ai" end
+    local t2 = tokens[i + 1]
+    if t2 then
+      local pair = t1 .. t2
+      if AI_TOKENS[pair] or ai_extra[pair] then return "ai" end
+      if BOT_TOKENS[pair] or bot_extra[pair] then is_bot = true end
+
+      local t3 = tokens[i + 2]
+      if t3 then
+        local triple = pair .. t3
+        if AI_TOKENS[triple] or ai_extra[triple] then return "ai" end
+        if BOT_TOKENS[triple] or bot_extra[triple] then is_bot = true end
+      end
+    end
   end
   -- L'AI ha la precedenza: un "claude[bot]" resta prima di tutto un assistente,
   -- percio' il verdetto bot si emette solo dopo aver scandito il nome intero.
@@ -1391,12 +1524,12 @@ function M.get_commit_details(path, limit, force)
           local c_clean = c_name:lower():gsub("[%s%-_%.]", "")
 
           local is_me = false
-          if local_git_name ~= "" and (c_clean == local_git_name or c_clean:find(local_git_name, 1, true)) then
+          if local_git_name ~= "" and c_clean ~= "" and (c_clean == local_git_name or c_clean:find(local_git_name, 1, true)) then
             is_me = true
-          else
+          elseif c_clean ~= "" then
             for _, o in ipairs(me_owners) do
               local o_clean = o:lower():gsub("[%s%-_%.]", "")
-              if c_clean == o_clean or c_clean:find(o_clean, 1, true) or o_clean:find(c_clean, 1, true) then
+              if o_clean ~= "" and (c_clean == o_clean or c_clean:find(o_clean, 1, true) or o_clean:find(c_clean, 1, true)) then
                 is_me = true
                 break
               end
@@ -1422,7 +1555,7 @@ function M.get_commit_details(path, limit, force)
         if repo_owner_clean ~= "" then
           for _, ast in ipairs(author_stats) do
             local c_clean = ast.name:lower():gsub("[%s%-_%.]", "")
-            if c_clean == repo_owner_clean or c_clean:find(repo_owner_clean, 1, true) or repo_owner_clean:find(c_clean, 1, true) then
+            if c_clean ~= "" and (c_clean == repo_owner_clean or c_clean:find(repo_owner_clean, 1, true) or repo_owner_clean:find(c_clean, 1, true)) then
               ast.is_owner = true
               owners_set[c_clean] = true
               matched_remote_owner = true
@@ -1463,7 +1596,7 @@ function M.get_commit_details(path, limit, force)
   local num_authors = #author_stats
   local show_author = num_authors > 1
 
-  local cmd = string.format("%s -C %s log HEAD -n %d --pretty=format:\"%%h|%%cr|%%an|%%s\" 2>/dev/null", git_cmd, vim.fn.shellescape(repo), limit)
+  local cmd = string.format("%s -C %s log HEAD -n %d --pretty=format:\"%%h%%x1f%%cr%%x1f%%an%%x1f%%s\" 2>/dev/null", git_cmd, vim.fn.shellescape(repo), limit)
   local handle = io.popen(cmd)
   local commits = {}
   if handle then
@@ -1471,9 +1604,9 @@ function M.get_commit_details(path, limit, force)
     handle:close()
     if output and output ~= "" then
       for line in output:gmatch("[^\r\n]+") do
-        local hash, age, author, subject = line:match("^([^|]+)|([^|]+)|([^|]+)|(.+)$")
-        if hash and age and subject then
-          local a_trim = vim.trim(author)
+        local hash, age, author, subject = line:match("^([^\031]+)\031([^\031]+)\031([^\031]*)\031(.*)$")
+        if hash and age then
+          local a_trim = vim.trim(author or "")
           local a_clean = a_trim:lower():gsub("[%s%-_%.]", "")
           local a_is_owner = owners_set[a_clean] or false
           local a_is_me = me_set[a_clean] or false
@@ -1481,7 +1614,7 @@ function M.get_commit_details(path, limit, force)
             hash = hash,
             age = age,
             author = a_trim,
-            subject = subject,
+            subject = subject or "",
             show_author = show_author,
             is_owner = a_is_owner,
             is_me = a_is_me,
@@ -1494,10 +1627,6 @@ function M.get_commit_details(path, limit, force)
 
   COMMIT_CACHE[key] = { commits = commits, stats = author_stats }
   return commits, author_stats
-end
-
-function M.get_recent_commits(path, limit)
-  return M.get_commit_details(path, limit)
 end
 
 --------------------------------------------------------------- commit in arrivo
@@ -1576,8 +1705,13 @@ local function save_seen()
       -- farebbe crescere il file con ogni progetto mai aperto.
       if type(v) == "number" and v > 0 then to_save[k] = v end
     end
-    local encoded = (next(to_save) == nil) and "{}" or vim.json.encode(to_save)
-    pcall(vim.fn.writefile, { encoded }, SEEN_FILE)
+    local ok_enc, encoded = true, "{}"
+    if next(to_save) ~= nil then
+      ok_enc, encoded = pcall(vim.json.encode, to_save)
+    end
+    if ok_enc and encoded then
+      pcall(vim.fn.writefile, { encoded }, SEEN_FILE)
+    end
   end, 500)
 end
 
@@ -1743,16 +1877,36 @@ local function do_refresh(path, want_fetch, authors, on_change, on_finish)
     steps[#steps + 1] = git_cmd .. " -C " .. q .. " fetch --quiet --no-tags 2>/dev/null"
   end
   steps[#steps + 1] = 'printf "\\037UP %s\\n" "$(' .. git_cmd .. " -C " .. q .. ' rev-parse --abbrev-ref @{u} 2>/dev/null)"'
-  steps[#steps + 1] = git_cmd .. " -C " .. q .. " log HEAD..@{u} --pretty=format:'%h|%cr|%an|%s' 2>/dev/null"
+  steps[#steps + 1] = git_cmd .. " -C " .. q .. " log HEAD..@{u} --pretty=format:'%h%x1f%cr%x1f%an%x1f%s' 2>/dev/null"
   local script = table.concat(steps, "; ")
 
   local out = {}
   local job = nil
   local finished = false
+  local timeout_timer = nil
 
-  local function finish()
+  local function finish(timed_out)
     if finished then return end
     finished = true
+    if timeout_timer then
+      pcall(function()
+        timeout_timer:stop()
+        timeout_timer:close()
+      end)
+      timeout_timer = nil
+    end
+
+    if timed_out then
+      local st = FETCH_STATE[path] or {}
+      st.running = false
+      if want_fetch then
+        st.last = uv.now()
+        st.misses = (st.misses or 0) + 1
+      end
+      FETCH_STATE[path] = st
+      if on_finish then on_finish() end
+      return
+    end
 
     local upstream, commits = nil, {}
     for _, line in ipairs(out) do
@@ -1760,13 +1914,13 @@ local function do_refresh(path, want_fetch, authors, on_change, on_finish)
       if up then
         upstream = (vim.trim(up) ~= "") and vim.trim(up) or nil
       else
-        local hash, age, author, subject = line:match("^([^|]+)|([^|]+)|([^|]+)|(.+)$")
-        if hash and age and subject then
+        local hash, age, author, subject = line:match("^([^\031]+)\031([^\031]+)\031([^\031]*)\031(.*)$")
+        if hash and age then
           commits[#commits + 1] = {
             hash = hash,
             age = age,
-            author = vim.trim(author),
-            subject = subject,
+            author = vim.trim(author or ""),
+            subject = subject or "",
             is_incoming = true,
           }
         end
@@ -1802,15 +1956,6 @@ local function do_refresh(path, want_fetch, authors, on_change, on_finish)
       save_seen()
     end
 
-    -- Il silenzio vale per la notifica, non per il pannello: il divider deve
-    -- comparire comunque. Percio' si segnala ogni variazione, in aumento come
-    -- in diminuzione, e si dice a parte se merita di essere annunciata: legare
-    -- il ridisegno all'avviso faceva sparire la cronologia dai progetti muti.
-    --
-    -- La sorveglianza si rilegge adesso, non quando il fetch e' stato messo in
-    -- coda: fra le due cose passa una richiesta di rete, e chi preme `b` in
-    -- quel momento si aspetta che valga per l'avviso che sta per arrivare, non
-    -- solo per il prossimo giro.
     local notifiable = M.is_watched(path, authors) and incoming_opts().notify
     if on_change and #commits ~= prev_count then
       on_change(path, INCOMING_CACHE[path], #commits - prev_count, notifiable)
@@ -1818,10 +1963,6 @@ local function do_refresh(path, want_fetch, authors, on_change, on_finish)
     if on_finish then on_finish() end
   end
 
-  -- Un repository privato via HTTPS senza credenziali in cache chiederebbe
-  -- utente e password su un terminale che non esiste, e il job resterebbe
-  -- appeso per sempre: qui ogni richiesta interattiva viene negata in partenza
-  -- e un timer chiude comunque la porta dopo `timeout` secondi.
   job = vim.fn.jobstart({ "sh", "-c", script }, {
     stdout_buffered = true,
     env = {
@@ -1834,33 +1975,21 @@ local function do_refresh(path, want_fetch, authors, on_change, on_finish)
       if data then out = data end
     end,
     on_stderr = function() end,
-    on_exit = function() vim.schedule(finish) end,
+    on_exit = function() vim.schedule(function() finish(false) end) end,
   })
 
   if not job or job <= 0 then
-    finish()
+    finish(true)
     return
   end
 
-  vim.defer_fn(function()
+  timeout_timer = uv.new_timer()
+  timeout_timer:start(opts.timeout * 1000, 0, vim.schedule_wrap(function()
     if not finished then
       pcall(vim.fn.jobstop, job)
-      vim.schedule(finish)
+      finish(true)
     end
-  end, opts.timeout * 1000)
-end
-
---- Stato della sorveglianza per un repository: utile per capire perche' un
---- progetto non si sta aggiornando quanto ci si aspetta.
---- @return table { last, running, misses, interval } - interval in secondi
-function M.incoming_state(path, watched)
-  local state = FETCH_STATE[path] or { last = 0, running = false, misses = 0 }
-  return {
-    last = state.last or 0,
-    running = state.running or false,
-    misses = state.misses or 0,
-    interval = effective_interval(incoming_opts().interval, state, watched ~= false),
-  }
+  end))
 end
 
 --- Ricalcolo puramente locale, senza rete: serve subito dopo un `git pull`,
@@ -1973,23 +2102,46 @@ local function parse_git_remote(origin_url)
   return nil
 end
 
+local function is_configured_owner(owner)
+  if not owner or owner == "" then return false end
+  local target = owner:lower()
+  local owners = config.options.me and config.options.me.owners or nil
+  if type(owners) ~= "table" then return false end
+  for _, o in ipairs(owners) do
+    if tostring(o):lower() == target then return true end
+  end
+  return false
+end
+
 function M.get_github_meta(path)
   local c = GH_CACHE[path]
   if type(c) == "table" then
     return c
   end
+  if c == false then
+    return nil
+  end
 
   local git_config = (M.git_root(path) or path) .. "/.git/config"
   if vim.fn.filereadable(git_config) == 1 then
-    local ok_lines, lines = pcall(vim.fn.readfile, git_config)
+    local ok_lines, lines = pcall(vim.fn.readfile, git_config, "", 120)
     if ok_lines and lines then
-      local content = table.concat(lines, "\n")
-      local remote_url = content:match('url%s*=%s*([^\r\n]+)')
+      local in_origin = false
+      local remote_url = nil
+      for _, l in ipairs(lines) do
+        if l:match('^%s*%[remote "origin"%]') then
+          in_origin = true
+        elseif l:match("^%s*%[") then
+          in_origin = false
+        elseif in_origin then
+          remote_url = l:match("^%s*url%s*=%s*([^\r\n]+)")
+          if remote_url then break end
+        end
+      end
       if remote_url then
         local r = parse_git_remote(remote_url)
         if r then
-          local current_user = (config.options.me and config.options.me.owners and config.options.me.owners[1]) or ""
-          local is_my_repo = (current_user ~= "" and r.owner:lower() == current_user:lower())
+          local is_my_repo = is_configured_owner(r.owner)
           local is_priv = is_my_repo and r.is_ssh
           local meta = {
             is_private = is_priv,
@@ -2010,10 +2162,6 @@ function M.get_github_meta(path)
     end
   end
 
-  if c == false then
-    return nil
-  end
-
   return nil
 end
 
@@ -2021,11 +2169,6 @@ end
 --- fare: chi accoda le richieste ha bisogno di sapere quando liberare lo slot,
 --- altrimenti la coda si ferma a meta'.
 function M.async_load_github_meta(path, callback, force)
-  -- Una richiesta per volta e per progetto. Senza questa guardia bastava che
-  -- il pannello ridisegnasse dentro la propria callback - cosa che fa - perche'
-  -- ogni ridisegno chiedesse di nuovo i metadati e ne spawnasse altri due
-  -- processi: una ricorsione che finiva per esaurire i descrittori di file
-  -- dell'intero Neovim ("too many open files"), non solo di questo plugin.
   if GH_INFLIGHT[path] then
     if callback then vim.schedule(callback) end
     return
@@ -2041,11 +2184,8 @@ function M.async_load_github_meta(path, callback, force)
   GH_INFLIGHT[path] = true
 
   if not force and M.has_gh_cache(path) then
-    local cached = GH_CACHE[path]
-    if type(cached) == "table" and not cached.is_fallback then
-      done()
-      return
-    end
+    done()
+    return
   end
 
   local repo = M.git_root(path)
@@ -2057,22 +2197,22 @@ function M.async_load_github_meta(path, callback, force)
 
   local git_cmd = git.shell_command()
   if not git_cmd then
-    -- Il fallback locale legge gia' origin da .git/config e mantiene almeno
-    -- nome, proprietario e URL anche quando Git non puo' essere avviato.
     M.get_github_meta(path)
     done()
     return
   end
+
   local r_cmd = string.format("%s -C %s remote get-url origin 2>/dev/null", git_cmd, vim.fn.shellescape(repo))
-  -- se il processo muore senza produrre output, on_stdout non scatta: senza
-  -- questa rete lo slot della coda non verrebbe mai liberato
+  local handed_off = false
+  local origin_out = nil
+
   local job = vim.fn.jobstart(r_cmd, {
     stdout_buffered = true,
-    on_exit = function()
-      vim.defer_fn(done, 50)
-    end,
     on_stdout = function(_, data)
-      local origin_url = (data and data[1]) and vim.trim(data[1]) or ""
+      if data then origin_out = data end
+    end,
+    on_exit = function()
+      local origin_url = (origin_out and origin_out[1]) and vim.trim(origin_out[1]) or ""
       local r = parse_git_remote(origin_url)
       if not r then
         GH_CACHE[path] = false
@@ -2080,14 +2220,18 @@ function M.async_load_github_meta(path, callback, force)
         return
       end
 
-      -- Se è GitHub, interroga GitHub CLI API per arricchire con stelle, fork, parent
       if r.forge == "github" then
+        handed_off = true
         local gh_cmd = string.format("gh api %s 2>/dev/null", vim.fn.shellescape("repos/" .. r.owner .. "/" .. r.repo))
-        vim.fn.jobstart(gh_cmd, {
+        local api_out = nil
+        local gh_job = vim.fn.jobstart(gh_cmd, {
           stdout_buffered = true,
           on_stdout = function(_, api_data)
-            if api_data and #api_data > 0 then
-              local api_str = table.concat(api_data, "\n")
+            if api_data then api_out = api_data end
+          end,
+          on_exit = function()
+            if api_out and #api_out > 0 then
+              local api_str = table.concat(api_out, "\n")
               local ok, parsed = pcall(vim.json.decode, api_str)
               if ok and type(parsed) == "table" and (parsed.stargazers_count or parsed.visibility or parsed.owner or parsed.parent or parsed.source) then
                 local is_priv = (parsed["private"] == true)
@@ -2103,7 +2247,7 @@ function M.async_load_github_meta(path, callback, force)
                 local my_stars = parsed.stargazers_count or 0
                 local my_forks = parsed.forks_count or 0
 
-                local res = {
+                GH_CACHE[path] = {
                   is_private = is_priv,
                   stars = (my_stars > 0) and my_stars or p_stars,
                   forks = (my_forks > 0) and my_forks or p_forks,
@@ -2117,16 +2261,14 @@ function M.async_load_github_meta(path, callback, force)
                   is_fallback = false,
                   fetched_at = os.time(),
                 }
-                GH_CACHE[path] = res
                 save_gh_cache_to_disk()
-                if callback then vim.schedule(callback) end
+                done()
                 return
               end
             end
 
-            local current_user = (config.options.me and config.options.me.owners and config.options.me.owners[1]) or ""
-            local is_my_repo = (current_user ~= "" and r.owner:lower() == current_user:lower())
-            local fallback = {
+            local is_my_repo = is_configured_owner(r.owner)
+            GH_CACHE[path] = {
               is_private = is_my_repo and r.is_ssh,
               stars = 0,
               forks = 0,
@@ -2138,16 +2280,16 @@ function M.async_load_github_meta(path, callback, force)
               is_fallback = true,
               fetched_at = os.time(),
             }
-            GH_CACHE[path] = fallback
             save_gh_cache_to_disk()
-            if callback then vim.schedule(callback) end
+            done()
           end,
         })
+        if not gh_job or gh_job <= 0 then
+          done()
+        end
       else
-        -- Per GitLab, Bitbucket, Codeberg e server Git remoti
-        local current_user = (config.options.me and config.options.me.owners and config.options.me.owners[1]) or ""
-        local is_my_repo = (current_user ~= "" and r.owner:lower() == current_user:lower())
-        local res = {
+        local is_my_repo = is_configured_owner(r.owner)
+        GH_CACHE[path] = {
           is_private = is_my_repo and r.is_ssh,
           stars = 0,
           forks = 0,
@@ -2159,10 +2301,10 @@ function M.async_load_github_meta(path, callback, force)
           is_fallback = false,
           fetched_at = os.time(),
         }
-        GH_CACHE[path] = res
         save_gh_cache_to_disk()
-        if callback then vim.schedule(callback) end
+        done()
       end
+      if not handed_off then done() end
     end,
   })
   if not job or job <= 0 then done() end
@@ -2180,17 +2322,13 @@ function M.load_github_meta_all(items)
   end
   if #queue == 0 then return end
 
-  local idx, running = 1, 0
+  local idx = 1
   local MAX = 6
   local function next_one()
     if idx > #queue then return end
     local path = queue[idx]
     idx = idx + 1
-    running = running + 1
-    M.async_load_github_meta(path, function()
-      running = running - 1
-      next_one()
-    end)
+    M.async_load_github_meta(path, next_one)
   end
   for _ = 1, math.min(MAX, #queue) do next_one() end
 end
@@ -2237,6 +2375,44 @@ local MAX_LOC_FILE_BYTES = 2 * 1024 * 1024
 -- accodano, e su un albero grande si sentono tutte.
 local LOC_INFLIGHT = {}
 
+--- Conta le righe di un file leggendo a blocchi raw via libuv senza allocare
+--- un array Lua di righe, e scartando subito i file binari (byte NUL nel primo
+--- blocco). Restituisce il numero di righe oppure nil se il file e' binario o
+--- illeggibile.
+local function count_file_lines_fast(filepath, size)
+  if size == 0 then return 0 end
+  local uv = vim.uv or vim.loop
+  local fd = uv.fs_open(filepath, "r", 438)
+  if not fd then return nil end
+
+  local chunk_size = math.min(size, 65536)
+  local offset = 0
+  local nl_count = 0
+  local last_byte = nil
+  local is_first = true
+
+  while offset < size do
+    local data = uv.fs_read(fd, chunk_size, offset)
+    if not data or #data == 0 then break end
+    if is_first then
+      is_first = false
+      -- Un byte NUL nei primi 4KB identifica quasi certamente un file binario
+      if data:sub(1, 4096):find("\0", 1, true) then
+        uv.fs_close(fd)
+        return nil
+      end
+    end
+    local _, n = data:gsub("\n", "")
+    nl_count = nl_count + n
+    last_byte = data:byte(#data)
+    offset = offset + #data
+  end
+
+  uv.fs_close(fd)
+  if offset == 0 then return 0 end
+  return (last_byte == 10) and nl_count or (nl_count + 1)
+end
+
 function M.calc_loc_async(item, on_done)
   if not item then return end
   if item.loc_lines and item.loc_files then
@@ -2249,50 +2425,87 @@ function M.calc_loc_async(item, on_done)
   if LOC_INFLIGHT[path] then return end
   LOC_INFLIGHT[path] = true
 
+  local uv = vim.uv or vim.loop
+  local SLICE_BUDGET_MS = 6
   local total_lines = 0
   local file_count = 0
+  local dir_stack = { { dir = path, depth = 0 } }
+  local file_queue = {}
+  local fq_idx = 1
+  local fq_len = 0
+  local scan_failed, scan_err = false, nil
 
-  vim.defer_fn(function()
-    local function scan(dir, depth)
-      if depth > MAX_SCAN_DEPTH then return end
-      local ok, handle = pcall(vim.uv.fs_scandir, dir)
-      if not ok or not handle then return end
-      while true do
-        local name, t = vim.uv.fs_scandir_next(handle)
-        if not name then break end
-        if not M.is_ignored(name) then
-          local full = dir .. "/" .. name
-          if t == "file" then
-            local ext = name:match("%.([^%.]+)$")
-            if not (ext and BINARY_EXTS[ext:lower()]) then
-              local st = vim.uv.fs_stat(full)
-              if st and (st.size or 0) <= MAX_LOC_FILE_BYTES then
-                local ok_f, f_lines = pcall(vim.fn.readfile, full)
-                if ok_f and f_lines then
-                  total_lines = total_lines + #f_lines
-                  file_count = file_count + 1
-                end
-              end
-            end
-          elseif t == "directory" then
-            scan(full, depth + 1)
-          end
-        end
-      end
+  local function finish()
+    if scan_failed then
+      report_scan_failure("righe di codice", path, false, scan_err)
     end
-
-    local ok_scan, err_scan = pcall(scan, path, 0)
-    report_scan_failure("righe di codice", path, ok_scan, err_scan)
     LOC_INFLIGHT[path] = nil
-    -- Anche se la scansione e' andata storta il risultato si scrive comunque:
-    -- lasciare i campi vuoti farebbe richiedere il conteggio a ogni ridisegno,
-    -- all'infinito, che e' esattamente il ciclo da cui questa guardia protegge.
-    item.loc_lines = ok_scan and total_lines or 0
-    item.loc_files = ok_scan and file_count or 0
+    item.loc_lines = (not scan_failed) and total_lines or 0
+    item.loc_files = (not scan_failed) and file_count or 0
     if on_done then
       vim.schedule(function() on_done(item.loc_lines, item.loc_files) end)
     end
-  end, 1)
+  end
+
+  -- Time-sliced traversal & chunked line counting: yields every ~6ms so even
+  -- huge repositories never freeze the editor.
+  local function step()
+    local deadline = uv.now() + SLICE_BUDGET_MS
+
+    while fq_idx <= fq_len or #dir_stack > 0 do
+      if fq_idx <= fq_len then
+        local full = file_queue[fq_idx]
+        file_queue[fq_idx] = nil
+        fq_idx = fq_idx + 1
+        local st = uv.fs_stat(full)
+        if st and (st.size or 0) <= MAX_LOC_FILE_BYTES then
+          local ok_c, n = pcall(count_file_lines_fast, full, st.size or 0)
+          if ok_c and n ~= nil then
+            total_lines = total_lines + n
+            file_count = file_count + 1
+          end
+        end
+      else
+        local frame = dir_stack[#dir_stack]
+        dir_stack[#dir_stack] = nil
+        if frame.depth <= MAX_SCAN_DEPTH then
+          local ok, handle = pcall(uv.fs_scandir, frame.dir)
+          if ok and handle then
+            local ok_loop, err_loop = pcall(function()
+              while true do
+                local name, t = uv.fs_scandir_next(handle)
+                if not name then break end
+                if not M.is_ignored(name) then
+                  local full = frame.dir .. "/" .. name
+                  if t == "file" then
+                    local ext = name:match("%.([^%.]+)$")
+                    if not (ext and BINARY_EXTS[ext:lower()]) then
+                      fq_len = fq_len + 1
+                      file_queue[fq_len] = full
+                    end
+                  elseif t == "directory" then
+                    dir_stack[#dir_stack + 1] = { dir = full, depth = frame.depth + 1 }
+                  end
+                end
+              end
+            end)
+            if not ok_loop then
+              scan_failed, scan_err = true, err_loop
+            end
+          end
+        end
+      end
+
+      if uv.now() >= deadline then
+        vim.schedule(step)
+        return
+      end
+    end
+
+    finish()
+  end
+
+  vim.defer_fn(step, 1)
 end
 
 

@@ -102,11 +102,31 @@ end
 
 ------------------------------------------------------------------------ polling
 
+local GH_TIMEOUT_MS = 20000
+
 --- Esegue `gh` in background e consegna le righe di stdout alla callback.
+--- Un timer di guardia garantisce che un processo appeso non blocchi mai
+--- permanentemente `polling = true`.
 local function gh(args, cb)
   local out = {}
   local cmd = { "gh" }
   vim.list_extend(cmd, args)
+  local finished = false
+  local guard_timer = nil
+
+  local function done(result, code)
+    if finished then return end
+    finished = true
+    if guard_timer then
+      pcall(function()
+        guard_timer:stop()
+        guard_timer:close()
+      end)
+      guard_timer = nil
+    end
+    vim.schedule(function() pcall(cb, result, code) end)
+  end
+
   local ok, job = pcall(vim.fn.jobstart, cmd, {
     stdout_buffered = true,
     on_stdout = function(_, data)
@@ -114,20 +134,31 @@ local function gh(args, cb)
     end,
     on_stderr = function() end,
     on_exit = function(_, code)
-      vim.schedule(function() cb(code == 0 and out or nil, code) end)
+      done(code == 0 and out or nil, code)
     end,
   })
   if not ok or not job or job <= 0 then
-    vim.schedule(function() cb(nil, -1) end)
+    done(nil, -1)
+    return
   end
+
+  guard_timer = uv.new_timer()
+  guard_timer:start(GH_TIMEOUT_MS, 0, vim.schedule_wrap(function()
+    if finished then return end
+    pcall(vim.fn.jobstop, job)
+    done(nil, -1)
+  end))
 end
 
 --- Login dell'account con cui `gh` è autenticato, memorizzato per sessione.
 local function whoami(cb)
   if me_login ~= nil then return cb(me_login) end
   gh({ "api", "user", "--jq", ".login" }, function(lines)
-    me_login = (lines and lines[1]) and vim.trim(lines[1]) or ""
-    cb(me_login)
+    local login = (lines and lines[1]) and vim.trim(lines[1]) or ""
+    if lines ~= nil and login ~= "" then
+      me_login = login
+    end
+    cb(login)
   end)
 end
 
@@ -163,16 +194,28 @@ local function has_pushed(full_name, login, cb)
     string.format("repos/%s/commits?author=%s&per_page=1", full_name, login),
     "--jq", "length",
   }, function(lines)
-    local n = tonumber(lines and lines[1] and vim.trim(lines[1])) or 0
+    if lines == nil then
+      return cb(false)
+    end
+    local n = tonumber(lines[1] and vim.trim(lines[1])) or 0
     eligible[full_name] = { ok = n > 0, at = now }
     cb(n > 0)
   end)
 end
 
+local function prune_eligible()
+  local now = os.time()
+  for k, hit in pairs(eligible) do
+    if type(hit) ~= "table" or not hit.at or (now - hit.at) >= ELIGIBLE_TTL then
+      eligible[k] = nil
+    end
+  end
+end
+
 --- Raccoglie i repo di un account, già filtrati secondo l'ambito.
 --- @param owner string
 --- @param scope string "owner" | "contributor" | "all"
---- @param cb fun(repos: table)  -- { { name, stars } }
+--- @param cb fun(repos: table, ok: boolean)  -- { { name, stars } }
 local function fetch_repos(owner, scope, cb)
   whoami(function(me)
     -- Per l'account autenticato si usa `user/repos`, che vede anche i privati
@@ -185,8 +228,11 @@ local function fetch_repos(owner, scope, cb)
 
     gh({ "api", "--paginate", endpoint, "--jq",
       '.[] | "\\(.full_name)\t\\(.stargazers_count)\t\\(.owner.login)"' }, function(lines)
+      if lines == nil then
+        return cb({}, false)
+      end
       local rows = {}
-      for _, l in ipairs(lines or {}) do
+      for _, l in ipairs(lines) do
         local name, n, own = l:match("^(%S+)\t(%d+)\t(%S+)$")
         if name then
           rows[#rows + 1] = { name = name, stars = tonumber(n), owner = own }
@@ -203,7 +249,7 @@ local function fetch_repos(owner, scope, cb)
             out[#out + 1] = r
           end
         end
-        return cb(out)
+        return cb(out, true)
       end
 
       local out, foreign = {}, {}
@@ -214,19 +260,30 @@ local function fetch_repos(owner, scope, cb)
           foreign[#foreign + 1] = r
         end
       end
-      if #foreign == 0 then return cb(out) end
+      if #foreign == 0 then return cb(out, true) end
 
-      local pending = #foreign
-      for _, r in ipairs(foreign) do
-        has_pushed(r.name, owner, function(ok)
-          if ok then out[#out + 1] = r end
-          pending = pending - 1
-          if pending == 0 then
-            write_json(ELIGIBLE_FILE, eligible)
-            cb(out)
-          end
-        end)
+      -- Finestra di concorrenza limitata (max 4 job `gh` paralleli) per non
+      -- saturare i limiti secondari di GitHub su organizzazioni numerose.
+      local MAX_CONCURRENT = 4
+      local idx, done_count = 0, 0
+      local function pump()
+        while idx < #foreign and (idx - done_count) < MAX_CONCURRENT do
+          idx = idx + 1
+          local r = foreign[idx]
+          has_pushed(r.name, owner, function(ok)
+            if ok then out[#out + 1] = r end
+            done_count = done_count + 1
+            if done_count == #foreign then
+              prune_eligible()
+              write_json(ELIGIBLE_FILE, eligible)
+              cb(out, true)
+            else
+              pump()
+            end
+          end)
+        end
       end
+      pump()
     end)
   end)
 end
@@ -277,10 +334,15 @@ function M.check(on_done)
 
     local pending = #owners
     local counts = {}
+    local any_failed = false
 
     for _, owner in ipairs(owners) do
-      fetch_repos(owner, scope, function(rows)
-        for _, r in ipairs(rows) do counts[r.name] = r.stars end
+      fetch_repos(owner, scope, function(rows, ok_fetch)
+        if not ok_fetch then
+          any_failed = true
+        else
+          for _, r in ipairs(rows) do counts[r.name] = r.stars end
+        end
 
         pending = pending - 1
         if pending > 0 then return end
@@ -289,6 +351,7 @@ function M.check(on_done)
         -- Primo avvio: si registra solo la linea di base, senza notificare
         -- le stelle già ricevute in passato.
         if snapshot == nil then
+          if any_failed then return finish({}, false) end
           snapshot = counts
           last_check = os.time()
           save_snapshot()
@@ -303,7 +366,14 @@ function M.check(on_done)
           end
         end
 
-        snapshot = counts
+        if any_failed then
+          -- Mantieni i repo degli account che hanno fallito temporaneamente
+          for name, n in pairs(counts) do
+            snapshot[name] = n
+          end
+        else
+          snapshot = counts
+        end
         last_check = os.time()
         save_snapshot()
 
@@ -316,7 +386,7 @@ function M.check(on_done)
           newest_stargazer(g.repo, g.total, function(who)
             g.who = who
             vim.defer_fn(function()
-              M.announce(g)
+              pcall(M.announce, g)
               shown = shown + 1
               if shown == #gained then finish(gained, false) end
             end, (i - 1) * 1200)
@@ -350,6 +420,11 @@ function M.start(silent)
   -- Anche qui il giro e' periodico: un errore non protetto tornerebbe identico
   -- a ogni intervallo finche' la sorveglianza non viene spenta a mano.
   timer:start(2000, interval, vim.schedule_wrap(function() pcall(M.check) end))
+
+  vim.api.nvim_create_autocmd("VimLeavePre", {
+    group = vim.api.nvim_create_augroup("ProjectHubStarsLeave", { clear = true }),
+    callback = function() M.stop(true) end,
+  })
 
   if not silent then
     notify.notify(
@@ -394,7 +469,7 @@ function M.status()
     total = total + n
   end
   return {
-    running = timer ~= nil,
+    running = M.is_running(),
     interval = math.max(30, tonumber(opts().interval) or 120),
     scope = tostring(opts().scope or "owner"),
     tracked = tracked,
@@ -430,6 +505,10 @@ end
 --- @param repo? string "owner/nome"; se omesso sceglie il repo con più stelle
 function M.rehearse(repo)
   local function run()
+    if polling then
+      notify.notify(i18n.t("star_rehearse_failed"), nil, "warn", "error")
+      return
+    end
     local target, best = repo, -1
     if not target then
       for name, n in pairs(snapshot or {}) do

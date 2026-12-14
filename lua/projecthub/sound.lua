@@ -20,19 +20,51 @@ local SOUND_MAP = {
 local last_typing_time = 0
 local active_typing_job = nil
 
-local function get_sound_dir()
+local SOUND_DIR = (function()
   local src = debug.getinfo(1, "S").source:sub(2)
   return vim.fn.fnamemodify(src, ":h:h:h") .. "/sounds/minimal"
+end)()
+
+local sound_file_cache = {}
+local function get_sound_file(name)
+  local cached = sound_file_cache[name]
+  if cached ~= nil then
+    return cached or nil
+  end
+  local base = SOUND_DIR .. "/" .. name
+  local resolved = false
+  if vim.fn.filereadable(base .. ".wav") == 1 then
+    resolved = base .. ".wav"
+  elseif vim.fn.filereadable(base .. ".mp3") == 1 then
+    resolved = base .. ".mp3"
+  end
+  sound_file_cache[name] = resolved
+  return resolved or nil
 end
 
-local function get_sound_file(name)
-  local base = get_sound_dir() .. "/" .. name
-  if vim.fn.filereadable(base .. ".wav") == 1 then
-    return base .. ".wav"
-  elseif vim.fn.filereadable(base .. ".mp3") == 1 then
-    return base .. ".mp3"
+local cached_platform = nil
+local cached_player = nil
+local function detect_player()
+  if cached_platform ~= nil then
+    return cached_platform, cached_player
   end
-  return nil
+  if vim.fn.has("mac") == 1 then
+    cached_platform, cached_player = "mac", "afplay"
+  elseif vim.fn.has("unix") == 1 then
+    cached_platform = "unix"
+    for _, bin in ipairs({ "pw-play", "paplay", "mpv", "ffplay" }) do
+      if vim.fn.executable(bin) == 1 then
+        cached_player = bin
+        break
+      end
+    end
+  elseif vim.fn.has("win32") == 1 then
+    cached_platform = "win32"
+    cached_player = (vim.fn.executable("ffplay") == 1) and "ffplay" or "powershell"
+  else
+    cached_platform, cached_player = "other", nil
+  end
+  return cached_platform, cached_player
 end
 
 --- Riproduce un effetto sonoro in background in modo asincrono (0ms di blocco UI).
@@ -68,33 +100,37 @@ function M.play(event, force)
     volume = math.max(0.05, volume * 0.35)
   end
 
-  if vim.fn.has("mac") == 1 then
-    -- macOS: afplay con qualità alta (-q 1) e volume lineare
-    local job = vim.fn.jobstart({ "afplay", "-q", "1", "-v", tostring(volume), sound_path }, { detach = true })
-    if event == "typing" then
-      active_typing_job = job
+  local platform, player = detect_player()
+  if not player then return end
+
+  local cmd = nil
+  if platform == "mac" then
+    cmd = { "afplay", "-q", "1", "-v", tostring(volume), sound_path }
+  elseif platform == "unix" then
+    if player == "pw-play" then
+      cmd = { "pw-play", "--volume", tostring(volume), sound_path }
+    elseif player == "paplay" then
+      local pa_vol = math.floor(math.max(0, math.min(65536, volume * 65536)))
+      cmd = { "paplay", "--volume=" .. tostring(pa_vol), sound_path }
+    elseif player == "mpv" then
+      cmd = { "mpv", "--no-video", "--volume=" .. tostring(math.floor(volume * 100)), sound_path }
+    elseif player == "ffplay" then
+      cmd = { "ffplay", "-nodisp", "-autoexit", "-volume", tostring(math.floor(volume * 100)), sound_path }
     end
-  elseif vim.fn.has("unix") == 1 then
-    -- Linux: tenta pw-play, paplay, mpv, ffplay o aplay
-    if vim.fn.executable("pw-play") == 1 then
-      vim.fn.jobstart({ "pw-play", sound_path }, { detach = true })
-    elseif vim.fn.executable("paplay") == 1 then
-      vim.fn.jobstart({ "paplay", sound_path }, { detach = true })
-    elseif vim.fn.executable("mpv") == 1 then
-      local vol_int = math.floor(volume * 100)
-      vim.fn.jobstart({ "mpv", "--no-video", "--volume=" .. tostring(vol_int), sound_path }, { detach = true })
-    elseif vim.fn.executable("ffplay") == 1 then
-      local vol_int = math.floor(volume * 100)
-      vim.fn.jobstart({ "ffplay", "-nodisp", "-autoexit", "-volume", tostring(vol_int), sound_path }, { detach = true })
-    end
-  elseif vim.fn.has("win32") == 1 then
-    -- Windows: PowerShell Media.SoundPlayer o ffplay
-    if vim.fn.executable("ffplay") == 1 then
-      local vol_int = math.floor(volume * 100)
-      vim.fn.jobstart({ "ffplay", "-nodisp", "-autoexit", "-volume", tostring(vol_int), sound_path }, { detach = true })
+  elseif platform == "win32" then
+    if player == "ffplay" then
+      cmd = { "ffplay", "-nodisp", "-autoexit", "-volume", tostring(math.floor(volume * 100)), sound_path }
     else
-      local ps_cmd = string.format("(New-Object Media.SoundPlayer '%s').PlaySync()", sound_path)
-      vim.fn.jobstart({ "powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd }, { detach = true })
+      local escaped = sound_path:gsub("'", "''")
+      local ps_cmd = string.format("(New-Object Media.SoundPlayer '%s').PlaySync()", escaped)
+      cmd = { "powershell", "-NoProfile", "-NonInteractive", "-Command", ps_cmd }
+    end
+  end
+
+  if cmd then
+    local job = vim.fn.jobstart(cmd, { detach = true })
+    if event == "typing" and type(job) == "number" and job > 0 then
+      active_typing_job = job
     end
   end
 end

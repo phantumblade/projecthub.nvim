@@ -9,22 +9,18 @@ local git = require("projecthub.git")
 
 local ICON_ERROR = "\u{f0156}"
 local ICON_SUCCESS = "\u{f012c}"
-local ICON_WARN = "\u{f0028}"
 local ICON_GLOBE = "\u{f059f}"
 local ICON_LOCK = "\u{f033e}"
 local ICON_DOC = "\u{f0219}"
 local ICON_FOLDER = "\u{f024f}"
 local ICON_GIT = "\u{f02a2}"
 local ICON_CLOCK = "\u{f00ed}"
-local ICON_TEAM = "\u{f04d3}"
 local ICON_NOTE = "\u{f082e}"
 local ICON_FOLDER_INSPECT = "\u{f02dc}"
 local ICON_RELOCATE = "\u{f06d2}"
-local ICON_GITHUB = "\u{f02a4}"
 local ICON_ADD = "\u{f03d4}"
 local ICON_HISTORY = "\u{f02da}"
 local ICON_OVERVIEW = "\u{e66a}"
-local ICON_TRASH = "\u{f0a79}"
 local ICON_UP_DIR = "\u{f005d}"
 local ICON_STAR = "\u{f005}" -- nf-fa-star
 local ICON_SYNCED = "\u{e63f}" -- nf-seti-checkbox
@@ -38,7 +34,6 @@ function M.is_open()
 end
 
 local ns = vim.api.nvim_create_namespace("projecthub")
-local ns_html = vim.api.nvim_create_namespace("projecthub_html")
 local ns_sb = vim.api.nvim_create_namespace("projecthub_scrollbar")
 local ns_psb = vim.api.nvim_create_namespace("projecthub_preview_scrollbar")
 local ns_input = vim.api.nvim_create_namespace("projecthub_input")
@@ -50,7 +45,6 @@ M.config = {
   height = config.options.window.height,
   left_ratio = config.options.window.left_ratio,
   min_card = config.options.window.min_card,
-  preview_lines = 400,
 }
 
 -- Icone per Proprietario, Organizzazione, Contributor e Fork (personalizzabili via setup()).
@@ -171,11 +165,20 @@ local function big_word(word)
   return rows
 end
 
-local render_list, render_preview, render_scrollbar, render_preview_scrollbar
+local render_list, render_preview, render_inspector, render_scrollbar, render_preview_scrollbar
 local scroll_preview, ensure_visible, sync_sel_with_scroll, refresh
 local move, filter, reapply, card_at_mouse
 
-local dw = vim.fn.strdisplaywidth
+local function mkbuf(scratch)
+  local b = vim.api.nvim_create_buf(false, true)
+  vim.bo[b].bufhidden = scratch and "hide" or "wipe"
+  if scratch then vim.bo[b].modifiable = false end
+  return b
+end
+
+local function dw(s)
+  return vim.api.nvim_strwidth(s or "")
+end
 
 local function fmt_num(num)
   if not num then return nil end
@@ -366,8 +369,6 @@ local function set_hl()
     ProjectsWatchOn = { fg = "#ff9e64", bold = true },
     ProjectsWatchOff = { fg = "#565f89" },
     ProjectsCommitBranch = { fg = "#73daca" },
-    ProjectsCommitAuthor = { fg = "#2ac3de" },
-    ProjectsCommitAuthorPill = { fg = "#7aa2f7", bg = "#273147", bold = true },
     ProjectsAuthorPill_1 = { fg = "#7aa2f7", bg = "#222a3d", bold = true },
     ProjectsAuthorPill_2 = { fg = "#73daca", bg = "#1d3331", bold = true },
     ProjectsAuthorPill_3 = { fg = "#bb9af7", bg = "#2b213b", bold = true },
@@ -382,7 +383,6 @@ local function set_hl()
     ProjectsAuthorPillBot = { fg = "#ea76cb", bg = "#35213a", bold = true },
     ProjectsCommitDate = { fg = "#565f89" },
     ProjectsPostItText = { fg = "#e0af68", bold = true },
-    ProjectsPostItMuted = { fg = "#565f89", italic = true },
     ProjectsHeaderPublic = { fg = "#73daca", bold = true },
     ProjectsHeaderPrivate = { fg = "#bb9af7", bold = true },
     ProjectsHeaderLocal = { fg = "#565f89", italic = true },
@@ -455,23 +455,25 @@ local function render_web_preview_in_box(st, p, pw)
     local script_path = "/tmp/ph_render.js"
 
     if vim.fn.filereadable(img_path) == 0 then
-      local js_code = string.format([[
+      local js_code = [[
 const { app, BrowserWindow } = require('electron');
 const fs = require('fs');
+const htmlFile = process.argv[2];
+const imgPath = process.argv[3];
 app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('disable-gpu');
 app.whenReady().then(async () => {
   const win = new BrowserWindow({ width: 1200, height: 900, show: false, webPreferences: { offscreen: true } });
-  await win.loadFile('%s');
+  await win.loadFile(htmlFile);
   await win.webContents.insertCSS('::-webkit-scrollbar { display: none !important; } body { overflow: hidden !important; }');
   await new Promise(r => setTimeout(r, 300));
   const image = await win.webContents.capturePage();
-  fs.writeFileSync('%s', image.toPNG());
+  fs.writeFileSync(imgPath, image.toPNG());
   app.quit();
 });
-]], html_file, img_path)
+]]
       vim.fn.writefile(vim.split(js_code, "\n"), script_path)
-      vim.fn.system({ electron_bin, script_path, html_file })
+      vim.fn.system({ electron_bin, script_path, html_file, img_path })
     end
 
     if vim.fn.filereadable(img_path) == 1 then
@@ -519,7 +521,7 @@ app.whenReady().then(async () => {
             footer_pos = "center",
           })
 
-          if st.preview and vim.api.nvim_win_is_valid(st.preview.sb_win) then
+          if st.preview and st.preview.sb_win and vim.api.nvim_win_is_valid(st.preview.sb_win) then
             pcall(vim.api.nvim_win_close, st.preview.sb_win, true)
           end
 
@@ -533,16 +535,22 @@ app.whenReady().then(async () => {
   end
 end
 
-local dw = vim.fn.strdisplaywidth
-
 local function fit(s, w)
   s = s or ""
   if w <= 0 then return "" end
   if dw(s) <= w then return s end
-  while dw(s) > w - 1 and vim.fn.strchars(s) > 0 do
-    s = vim.fn.strcharpart(s, 0, vim.fn.strchars(s) - 1)
+  if w == 1 then return "…" end
+  local target = w - 1
+  local lo, hi = 0, vim.fn.strchars(s)
+  while lo < hi do
+    local mid = math.floor((lo + hi + 1) / 2)
+    if dw(vim.fn.strcharpart(s, 0, mid)) <= target then
+      lo = mid
+    else
+      hi = mid - 1
+    end
   end
-  return s .. "…"
+  return vim.fn.strcharpart(s, 0, lo) .. "…"
 end
 
 -- Traduce il codice stabile restituito da P.add_custom_extra() in un
@@ -563,8 +571,25 @@ local function add_extra_result_text(code, arg)
 end
 
 local notify_mod = require("projecthub.notify")
-local NOTIFY_THEMES = notify_mod.themes
 local notify = notify_mod.notify
+
+local cached_git_user_name = nil
+local function get_cached_git_user_name()
+  if cached_git_user_name ~= nil then
+    return cached_git_user_name
+  end
+  cached_git_user_name = ""
+  local git_cmd = git.shell_command()
+  local p_git = git_cmd and io.popen(git_cmd .. " config user.name 2>/dev/null") or nil
+  if p_git then
+    local g_out = p_git:read("*a")
+    p_git:close()
+    if g_out and vim.trim(g_out) ~= "" then
+      cached_git_user_name = vim.trim(g_out)
+    end
+  end
+  return cached_git_user_name
+end
 
 local function get_author_pill_hl(author_name, kind)
   if kind then return "ProjectsAuthorPillBot" end
@@ -587,32 +612,24 @@ local function get_author_token(word, st)
 
   local w_clean = raw_w:lower():gsub("[%s%-_%./\\]", "")
   local me_owners = (config.options and config.options.me and config.options.me.owners) or {}
-  local is_owner_match = false
   local matched_name = nil
 
   -- 1. Check me.owners (e.g. phantumblade, AndreaPerini, Andrea Perini)
   for _, o in ipairs(me_owners) do
     local o_clean = o:lower():gsub("[%s%-_%./\\]", "")
     if o_clean == w_clean then
-      is_owner_match = true
       matched_name = o
       break
     end
   end
 
-  -- 2. Check local git config user.name
+  -- 2. Check cached local git config user.name (zero subprocesses per keystroke)
   if not matched_name then
-    local git_cmd = git.shell_command()
-    local p_git = git_cmd and io.popen(git_cmd .. " config user.name 2>/dev/null") or nil
-    if p_git then
-      local g_out = p_git:read("*a")
-      p_git:close()
-      if g_out and vim.trim(g_out) ~= "" then
-        local g_clean = vim.trim(g_out):lower():gsub("[%s%-_%./\\]", "")
-        if g_clean == w_clean then
-          is_owner_match = true
-          matched_name = vim.trim(g_out)
-        end
+    local g_name = get_cached_git_user_name()
+    if g_name ~= "" then
+      local g_clean = g_name:lower():gsub("[%s%-_%./\\]", "")
+      if g_clean == w_clean then
+        matched_name = g_name
       end
     end
   end
@@ -652,6 +669,12 @@ local function get_author_token(word, st)
 end
 
 local function get_token_autocomplete_candidates(st)
+  local all_ref = st and st.all or nil
+  local all_n = all_ref and #all_ref or 0
+  if st and st.autocomplete_candidates and st.autocomplete_all_ref == all_ref and st.autocomplete_all_n == all_n then
+    return st.autocomplete_candidates
+  end
+
   local list = {}
   local seen = {}
 
@@ -679,8 +702,8 @@ local function get_token_autocomplete_candidates(st)
     add(o, o, get_author_pill_hl(o), "author")
   end
 
-  if st and st.all then
-    for _, it in ipairs(st.all) do
+  if all_ref then
+    for _, it in ipairs(all_ref) do
       local meta = P.get_github_meta(it.path)
       if meta and meta.owner then
         add(meta.owner, meta.owner, get_author_pill_hl(meta.owner), "author")
@@ -695,18 +718,25 @@ local function get_token_autocomplete_candidates(st)
     return a.token < b.token
   end)
 
+  if st then
+    st.autocomplete_candidates = list
+    st.autocomplete_all_ref = all_ref
+    st.autocomplete_all_n = all_n
+  end
   return list
 end
 
 local function join(chunks)
-  local text, hls = "", {}
+  local parts, hls = {}, {}
+  local offset = 0
   for _, c in ipairs(chunks) do
     local str = tostring(c[1] or "")
-    local from = #text
-    text = text .. str
-    if c[2] then hls[#hls + 1] = { from, #text, c[2] } end
+    local len = #str
+    parts[#parts + 1] = str
+    if c[2] then hls[#hls + 1] = { offset, offset + len, c[2] } end
+    offset = offset + len
   end
-  return text, hls
+  return table.concat(parts), hls
 end
 
 local function chunks_width(chunks)
@@ -788,6 +818,16 @@ local function slice_chunks_by_char(chunks, offset, max_w)
   local result = {}
   local current_pos = 0
   local accumulated_w = 0
+  local run_hl = nil
+  local run_parts = nil
+
+  local function flush_run()
+    if run_parts and #run_parts > 0 then
+      result[#result + 1] = { table.concat(run_parts), run_hl }
+      run_parts = nil
+      run_hl = nil
+    end
+  end
 
   for _, chunk in ipairs(chunks) do
     local text = chunk[1]
@@ -802,10 +842,12 @@ local function slice_chunks_by_char(chunks, offset, max_w)
         current_pos = current_pos + char_w
       else
         if accumulated_w + char_w <= max_w then
-          if #result > 0 and result[#result][2] == hl then
-            result[#result][1] = result[#result][1] .. char_str
+          if run_parts and run_hl == hl then
+            run_parts[#run_parts + 1] = char_str
           else
-            result[#result + 1] = { char_str, hl }
+            flush_run()
+            run_hl = hl
+            run_parts = { char_str }
           end
           accumulated_w = accumulated_w + char_w
         else
@@ -819,6 +861,7 @@ local function slice_chunks_by_char(chunks, offset, max_w)
     end
   end
 
+  flush_run()
   if accumulated_w < max_w then
     result[#result + 1] = { string.rep(" ", max_w - accumulated_w), "ProjectsMeta" }
   end
@@ -910,17 +953,16 @@ local function card(p, w, sel, st)
 
   local rendered_legend = {}
   if #legend_chunks > 0 then
-    if chunks_width(legend_chunks) > iw then
+    local legend_w = chunks_width(legend_chunks)
+    if legend_w > iw then
+      if st then st.has_marquee = true end
       local loop_chunks = {}
       vim.list_extend(loop_chunks, legend_chunks)
       loop_chunks[#loop_chunks + 1] = { "   •   ", "ProjectsMeta" }
       vim.list_extend(loop_chunks, legend_chunks)
 
-      local total_chars = 0
-      for _, c in ipairs(legend_chunks) do total_chars = total_chars + vim.fn.strchars(c[1]) end
-      total_chars = total_chars + 7
-
-      local offset = (st and st.marquee_offset or 0) % math.max(1, total_chars)
+      local total_w = legend_w + 7
+      local offset = (st and st.marquee_offset or 0) % math.max(1, total_w)
       rendered_legend = slice_chunks_by_char(loop_chunks, offset, iw)
     else
       rendered_legend = slice_chunks_by_char(legend_chunks, 0, iw)
@@ -1007,7 +1049,7 @@ local function conceal_html_tags(buf)
 
   local lines = vim.api.nvim_buf_get_lines(buf, 0, 400, false)
   for i, line in ipairs(lines) do
-    for s_idx, tag, e_idx in line:gmatch("()<([^>]+)>()") do
+    for s_idx, e_idx in line:gmatch("()<[^>]+>()") do
       pcall(vim.api.nvim_buf_set_extmark, buf, ns_html, i - 1, s_idx - 1, {
         end_col = e_idx - 1,
         conceal = "",
@@ -1051,7 +1093,8 @@ local function highlight_input_languages(st)
   local col = cur[2]
   local check_len = col
   if mode ~= "i" and check_len < #line then
-    check_len = check_len + 1
+    local ch = vim.fn.strcharpart(line:sub(col + 1), 0, 1)
+    check_len = col + math.max(1, #ch)
   end
   local ext_col = math.max(col, check_len)
   local before_cursor = line:sub(1, ext_col)
@@ -1168,7 +1211,7 @@ render_preview_scrollbar = function(st)
   vim.api.nvim_buf_clear_namespace(sbuf, ns_psb, 0, -1)
   for _, hl in ipairs(hls) do
     pcall(vim.api.nvim_buf_set_extmark, sbuf, ns_psb, hl[1], 0, {
-      end_col = 1,
+      end_col = 3,
       hl_group = hl[2],
       priority = 300,
     })
@@ -1224,7 +1267,7 @@ render_scrollbar = function(st)
   vim.api.nvim_buf_clear_namespace(sbuf, ns_sb, 0, -1)
   for _, hl in ipairs(hls) do
     pcall(vim.api.nvim_buf_set_extmark, sbuf, ns_sb, hl[1], 0, {
-      end_col = 1,
+      end_col = 3,
       hl_group = hl[2],
       priority = 300,
     })
@@ -1257,13 +1300,13 @@ scroll_preview = function(st, lines)
     end
   end)
   render_preview_scrollbar(st)
-  if need_more_commits and st.inspector_mode then
+  if need_more_commits and (st.view_mode or "inspector") == "inspector" then
     render_inspector(st)
   end
 end
 
-local function render_inspector(st)
-  if not (st.preview and vim.api.nvim_win_is_valid(st.preview.win)) then return end
+render_inspector = function(st)
+  if st.closed or not (st.preview and vim.api.nvim_win_is_valid(st.preview.win)) then return end
 
   local p = st.items[st.sel]
   if not p then
@@ -1284,22 +1327,26 @@ local function render_inspector(st)
   end
   local buf = st.preview.buf
 
+  local same_context = (st.preview_last_path == p.path) and (st.preview_last_commits == (st.show_all_commits == true))
   local saved_view = nil
-  if vim.api.nvim_win_is_valid(st.preview.win) and vim.api.nvim_win_get_buf(st.preview.win) == buf then
+  if same_context and vim.api.nvim_win_is_valid(st.preview.win) and vim.api.nvim_win_get_buf(st.preview.win) == buf then
     saved_view = vim.api.nvim_win_call(st.preview.win, vim.fn.winsaveview)
   end
+  st.preview_last_path = p.path
+  st.preview_last_commits = (st.show_all_commits == true)
 
   vim.bo[buf].modifiable = true
   vim.bo[buf].readonly = false
   vim.bo[buf].bufhidden = "hide"
   vim.bo[buf].filetype = ""
+  vim.api.nvim_buf_clear_namespace(buf, ns_html, 0, -1)
 
   local pw = vim.api.nvim_win_get_width(st.preview.win)
   local ph = vim.api.nvim_win_get_height(st.preview.win)
 
   if not (p.loc_lines and p.loc_files) then
     P.calc_loc_async(p, function()
-      if st.inspector_mode and st.items[st.sel] == p then
+      if not st.closed and (st.view_mode or "inspector") == "inspector" and st.items[st.sel] == p then
         render_inspector(st)
       end
     end)
@@ -1315,7 +1362,7 @@ local function render_inspector(st)
   local sel_idx = st.sel
   if not P.has_gh_cache(p.path) then
     P.async_load_github_meta(p.path, function()
-      if vim.api.nvim_win_is_valid(st.preview.win) and st.sel == sel_idx and st.inspector_mode then
+      if not st.closed and vim.api.nvim_win_is_valid(st.preview.win) and st.sel == sel_idx and (st.view_mode or "inspector") == "inspector" then
         render_preview(st)
       end
     end)
@@ -1329,12 +1376,6 @@ local function render_inspector(st)
     if hl then
       hls[#hls + 1] = { #lines - 1, 0, #text, hl }
     end
-  end
-
-  local function fmt_num(num)
-    if not num then return nil end
-    local str = tostring(num):reverse():gsub("(%d%d%d)", "%1."):reverse():gsub("^%.", "")
-    return str
   end
 
   local function add_commit_row(c, b_name, max_w)
@@ -1930,7 +1971,7 @@ local function render_inspector(st)
     if is_custom_note then
       add_box_row("", "ProjectsDesc", true)
       local clean_n = vim.trim(note)
-      local c_cnt = #clean_n
+      local c_cnt = vim.fn.strchars(clean_n)
       local w_cnt = 0
       for _ in clean_n:gmatch("%S+") do w_cnt = w_cnt + 1 end
       local stats_str = ""
@@ -2034,21 +2075,15 @@ local function render_inspector(st)
     footer_preview[#footer_preview + 1] = { " g ", "ProjectsLazyBtnKey" }
   end
 
-  if p.is_missing then
-    footer_preview[#footer_preview + 1] = { "  ", "NormalFloat" }
-    footer_preview[#footer_preview + 1] = { " " .. i18n.t("btn_reconnect") .. " ", "ProjectsLazyBtnLabel" }
-    footer_preview[#footer_preview + 1] = { " r ", "ProjectsLazyBtnKey" }
-  end
-
-
-
   pcall(vim.api.nvim_win_set_config, st.preview.win, {
     title = { { " " .. ICON_OVERVIEW .. " " .. (st.show_all_commits and i18n.t("title_commits") or i18n.t("title_info")) .. " ", "ProjectsTitleSpecial" } },
     title_pos = "right",
     footer = footer_preview,
     footer_pos = "center",
   })
-  pcall(vim.api.nvim_win_set_cursor, st.preview.win, { 1, 0 })
+  if not saved_view then
+    pcall(vim.api.nvim_win_set_cursor, st.preview.win, { 1, 0 })
+  end
   render_preview_scrollbar(st)
 end
 
@@ -2494,11 +2529,6 @@ render_preview = function(st)
     end
 
     vim.api.nvim_win_set_buf(st.preview.win, buf)
-    pcall(vim.api.nvim_set_option_value, "conceallevel", 3, { win = st.preview.win })
-    pcall(vim.api.nvim_set_option_value, "concealcursor", "nvic", { win = st.preview.win })
-    pcall(vim.api.nvim_set_option_value, "spell", false, { win = st.preview.win })
-
-    st.preview.shown = buf
     title = vim.fn.fnamemodify(readme, ":t")
   else
     if not vim.api.nvim_buf_is_valid(st.preview.buf) then
@@ -2635,6 +2665,14 @@ sync_sel_with_scroll = function(st)
 end
 
 render_list = function(st, is_marquee_tick)
+  if st.closed or not (st.list and st.list.buf and vim.api.nvim_buf_is_valid(st.list.buf)) then return end
+  if is_marquee_tick then
+    if st.welcome_mode or st.dir_picker_mode or #(st.items or {}) == 0 or not st.has_marquee then
+      return
+    end
+  else
+    st.has_marquee = false
+  end
   local w = st.list.width
   local cols = w >= (M.config.min_card * 2 + 4) and 2 or 1
   local cw, pad_left, col_gap
@@ -3411,7 +3449,7 @@ filter = function(st, immediate)
   local d_timer = (vim.uv or vim.loop).new_timer()
   st.filter_debounce_timer = d_timer
   d_timer:start(100, 0, vim.schedule_wrap(function()
-    if not closed then
+    if not st.closed then
       apply_filter()
     end
     pcall(function() d_timer:stop(); d_timer:close() end)
@@ -3420,9 +3458,10 @@ filter = function(st, immediate)
 end
 
 reapply = function(st)
+  if st.closed then return end
   local corrente = st.items[st.sel]
   P.sort(st.all)
-  filter(st)
+  filter(st, true)
   if corrente then
     for i, it in ipairs(st.items) do
       if it.path == corrente.path then
@@ -3439,19 +3478,20 @@ card_at_mouse = function(st)
   if m.winid ~= st.list.win or m.line <= 0 then return nil end
   if not (st.pos and st.items) then return nil end
 
-  for idx, lnum in pairs(st.pos) do
-    if m.line >= lnum and m.line <= lnum + CARD_ROWS - 1 then
-      local is_right = (st.cols == 2 and m.wincol > st.card_width + 2)
-      local final_idx = is_right and (idx + 1) or idx
-      if st.items[final_idx] then
-        return final_idx
-      end
-    end
+  local base_idx = st.rows and st.rows[m.line]
+  if not base_idx then return nil end
+  local is_right = (st.cols == 2 and m.wincol > st.card_width + 2)
+  local final_idx = is_right and (base_idx + 1) or base_idx
+  if st.items[final_idx] and st.pos[final_idx] == st.pos[base_idx] then
+    return final_idx
   end
   return nil
 end
 
 function M.open()
+  if M.active_st and M.active_st.close then
+    pcall(M.active_st.close)
+  end
   set_hl()
   local all = P.list()
   -- Nessun progetto: invece di rifiutarsi di aprire (lasciando l'utente senza
@@ -3466,14 +3506,7 @@ function M.open()
   local LWf = math.floor(TW * M.config.left_ratio)
   local LW, RW = LWf - 2, TW - LWf - 2
 
-  local st = { all = all, items = all, sel = 1, inspector_mode = true, welcome_mode = welcome }
-
-  local function mkbuf(scratch)
-    local b = vim.api.nvim_create_buf(false, true)
-    vim.bo[b].bufhidden = scratch and "hide" or "wipe"
-    if scratch then vim.bo[b].modifiable = false end
-    return b
-  end
+  local st = { all = all, items = all, sel = 1, view_mode = "inspector", welcome_mode = welcome, closed = false }
 
   local backdrop_buf = mkbuf(true)
   local backdrop_win = vim.api.nvim_open_win(backdrop_buf, false, {
@@ -3617,7 +3650,7 @@ function M.open()
       })
     end
 
-    if vim.api.nvim_win_is_valid(st.preview.sb_win) then
+    if st.preview.sb_win and vim.api.nvim_win_is_valid(st.preview.sb_win) then
       if st.dir_picker_mode then
         pcall(vim.api.nvim_win_close, st.preview.sb_win, true)
       else
@@ -3639,15 +3672,31 @@ function M.open()
   vim.cmd("stopinsert")
 
   local closed = false
+  local grp = nil
   local function close()
     if closed then return end
     closed = true
+    st.closed = true
+    if M.active_st == st then
+      M.active_st = nil
+    end
+    if grp then
+      pcall(vim.api.nvim_del_augroup_by_id, grp)
+      grp = nil
+    end
     if st.marquee_timer then
       pcall(function()
         st.marquee_timer:stop()
         st.marquee_timer:close()
       end)
       st.marquee_timer = nil
+    end
+    if st.filter_debounce_timer then
+      pcall(function()
+        st.filter_debounce_timer:stop()
+        st.filter_debounce_timer:close()
+      end)
+      st.filter_debounce_timer = nil
     end
     clear_kitty_graphics()
     if vim.api.nvim_win_is_valid(backdrop_win) then
@@ -3664,18 +3713,31 @@ function M.open()
         pcall(vim.api.nvim_win_close, st[k].win, true)
       end
     end
+    local bufs_to_delete = {
+      backdrop_buf,
+      st.input and st.input.buf,
+      st.list and st.list.buf,
+      st.list and st.list.sb_buf,
+      st.preview and st.preview.buf,
+      st.preview and st.preview.sb_buf,
+    }
+    for _, b in ipairs(bufs_to_delete) do
+      if b and vim.api.nvim_buf_is_valid(b) then
+        pcall(vim.api.nvim_buf_delete, b, { force = true })
+      end
+    end
   end
   st.close = close
 
   local function open_sel(idx)
+    if st.welcome_mode then return end
     local p = st.items[idx or st.sel]
+    if not p then return end
     sound.play("select")
     vim.cmd("stopinsert")
     close()
-    if p then
-      P.add_recent(p.path)
-      P.open(p.path)
-    end
+    P.add_recent(p.path)
+    P.open(p.path)
   end
 
   local function map(bufs, mode, keys, fn)
@@ -3799,6 +3861,7 @@ function M.open()
     -- e stelle e fork sono la cosa che cambia senza toccare il disco.
     P.expire_gh_cache()
     P.load_git(st.all, function()
+      if st.closed then return end
       render_list(st)
       if (st.view_mode or "inspector") == "inspector" then render_preview(st) end
     end, true)
@@ -4086,17 +4149,21 @@ function M.open()
   end)
 
   local function prompt_note()
+    if st.dir_picker_mode or st.welcome_mode then return end
     local p = st.items[st.sel]
     if not p then return end
     local current_note = P.get_note(p.path)
 
-    st.inspector_mode = true
+    st.view_mode = "inspector"
     refresh(st)
 
+    st.suppress_win_enter = true
     vim.ui.input({
       prompt = i18n.t("prompt_note", p.name),
       default = current_note,
     }, function(input)
+      st.suppress_win_enter = false
+      if st.closed then return end
       if input ~= nil and vim.trim(input) ~= "" then
         P.save_note(p.path, vim.trim(input))
         notify(i18n.t("notify_note_saved", p.name), nil, "checkpoint", "checkpoint")
@@ -4104,7 +4171,7 @@ function M.open()
         P.save_note(p.path, "")
         notify(i18n.t("notify_note_removed", p.name), nil, "delete", "delete")
       end
-      st.inspector_mode = true
+      st.view_mode = "inspector"
       refresh(st)
       if st.list and vim.api.nvim_win_is_valid(st.list.win) then
         pcall(vim.api.nvim_set_current_win, st.list.win)
@@ -4113,10 +4180,11 @@ function M.open()
     end)
   end
 
-  map(all_bufs, "n", { "q", "<Esc>" }, function()
+  map(all_bufs, "n", { "q" }, function()
     if st.dir_picker_mode then
       st.dir_picker_mode = false
       st.dir_picker_relocate = nil
+      st.dir_picker_scan = false
       refresh(st)
     else
       close()
@@ -4175,15 +4243,16 @@ function M.open()
   map(all_bufs, "n", { "j" }, move_down)
   map(all_bufs, "n", { "k" }, move_up)
   map(all_bufs, "n", { "l" }, move_right)
-  map(all_bufs, "n", { "h", "<BS>" }, move_left)
+  map({ st.list.buf, st.preview.buf }, "n", { "h", "<BS>" }, move_left)
+  map(st.input.buf, "n", { "h" }, move_left)
   map(all_bufs, "n", { "gg", "<Home>" }, function()
-    if #st.items > 0 then
+    if not st.dir_picker_mode and #st.items > 0 then
       st.sel = 1
       refresh(st)
     end
   end)
   map(all_bufs, "n", { "G", "<End>" }, function()
-    if #st.items > 0 then
+    if not st.dir_picker_mode and #st.items > 0 then
       st.sel = #st.items
       refresh(st)
     end
@@ -4198,6 +4267,7 @@ function M.open()
     if st.dir_picker_mode then
       st.dir_picker_mode = false
       st.dir_picker_relocate = nil
+      st.dir_picker_scan = false
       refresh(st)
       return
     end
@@ -4259,7 +4329,7 @@ function M.open()
         end)
         render_preview_scrollbar(st)
 
-        if target_top + ph >= total_lines - 3 and st.inspector_mode then
+        if target_top + ph >= total_lines - 3 and (st.view_mode or "inspector") == "inspector" then
           local p_item = st.items[st.sel]
           local total_git_commits = (p_item and p_item.git and tonumber(p_item.git.commits)) or 0
           local cur_lim = st.commit_limit or 100
@@ -4297,9 +4367,16 @@ function M.open()
   map(all_bufs, { "i", "n" }, { "<ScrollWheelUp>" }, function() wheel(false) end)
   map(all_bufs, { "i", "n" }, { "<ScrollWheelLeft>", "<ScrollWheelRight>" }, function() end)
 
-  vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged", "CursorMovedI", "CursorMoved" }, {
+  grp = vim.api.nvim_create_augroup("CustomProjects_" .. st.input.buf, { clear = true })
+
+  vim.api.nvim_create_autocmd({ "CursorMovedI", "CursorMoved" }, {
+    group = grp,
     buffer = st.input.buf,
-    callback = function() filter(st) end,
+    callback = function()
+      if not st.closed then
+        highlight_input_languages(st)
+      end
+    end,
   })
 
   for _, b in ipairs(all_bufs) do
@@ -4313,8 +4390,6 @@ function M.open()
       close()
     end, { force = true })
   end
-
-  local grp = vim.api.nvim_create_augroup("CustomProjects_" .. st.input.buf, { clear = true })
 
   for _, b in ipairs(all_bufs) do
     -- Volutamente senza QuitPre. Chiudere le finestre da dentro QuitPre manda
@@ -4335,14 +4410,14 @@ function M.open()
   vim.api.nvim_create_autocmd("WinEnter", {
     group = grp,
     callback = function()
-      if closed then return true end
+      if closed or st.suppress_win_enter then return end
       local cur = vim.api.nvim_get_current_win()
       if cur ~= st.input.win and cur ~= st.list.win and cur ~= st.preview.win and cur ~= st.list.sb_win and cur ~= st.preview.sb_win then
         close()
       end
     end,
   })
-  vim.api.nvim_create_autocmd("ColorScheme", { buffer = st.input.buf, callback = set_hl })
+  vim.api.nvim_create_autocmd("ColorScheme", { group = grp, buffer = st.input.buf, callback = set_hl })
 
   local is_refreshing_git = false
   local last_type_time = 0
@@ -4527,8 +4602,10 @@ function M.open()
   end
 
   vim.api.nvim_create_autocmd({ "TextChangedI", "TextChanged" }, {
+    group = grp,
     buffer = st.input.buf,
     callback = function()
+      if closed then return end
       last_type_time = (vim.uv or vim.loop).now()
       sound.play("typing")
       filter(st)
@@ -4573,6 +4650,15 @@ function M.open()
     end,
   })
 
+  local function by_tier(...)
+    local voluti, fuori = {}, {}
+    for _, t in ipairs({ ... }) do voluti[t] = true end
+    for _, it in ipairs(st.all) do
+      if voluti[P.activity_tier(it)] then fuori[#fuori + 1] = it end
+    end
+    return fuori
+  end
+
   st.marquee_offset = 0
   local live_git_tick = 0
   local timer = (vim.uv or vim.loop).new_timer()
@@ -4587,37 +4673,15 @@ function M.open()
     end
     st.marquee_offset = st.marquee_offset + 1
 
-    -- Il battito non deve poter diventare una sorgente di errori a ripetizione.
-    -- Qualunque cosa fallisca qui dentro - una finestra sparita sotto le mani,
-    -- un progetto rimosso a meta' giro - fallirebbe di nuovo mezzo secondo
-    -- dopo, e l'utente si troverebbe lo schermo pieno di messaggi identici
-    -- senza un modo ovvio per fermarli. Un giro saltato non si nota; una
-    -- valanga di errori si'.
-    if st.list and vim.api.nvim_win_is_valid(st.list.win) and vim.api.nvim_buf_is_valid(st.list.buf) then
+    if st.has_marquee and st.list and vim.api.nvim_win_is_valid(st.list.win) and vim.api.nvim_buf_is_valid(st.list.buf) then
       pcall(render_list, st, true)
     end
 
-    pcall(check_drives)
-
-    -- Il ritmo segue quanto un progetto e' vivo. Su una installazione reale
-    -- quattro progetti su trentuno erano stati toccati nell'ultima settimana e
-    -- ventuno erano fermi da oltre un mese: rileggere git per tutti allo stesso
-    -- ritmo significava lavorare quasi solo su cartelle che non cambiavano.
-    --
-    -- Il progetto selezionato resta sempre a cinque secondi, qualunque sia la
-    -- sua eta': se lo stai guardando lo vuoi vivo. I dormienti non hanno un
-    -- ritmo proprio, ma vengono comunque aggiornati quando torni sulla
-    -- finestra, quando salvi un file e quando li selezioni.
-    local function by_tier(...)
-      local voluti, fuori = {}, {}
-      for _, t in ipairs({ ... }) do voluti[t] = true end
-      for _, it in ipairs(st.all) do
-        if voluti[P.activity_tier(it)] then fuori[#fuori + 1] = it end
-      end
-      return fuori
+    live_git_tick = live_git_tick + 1
+    if live_git_tick % 4 == 0 then
+      pcall(check_drives)
     end
 
-    live_git_tick = live_git_tick + 1
     local warm_every = math.max(60, tonumber((config.options.polling or {}).warm_interval) or 300)
 
     if live_git_tick % (warm_every * 2) == 0 then
@@ -4660,9 +4724,13 @@ function M.refresh()
   if not M.is_open() then return end
   local st = M.active_st
   st.all = P.list(true)
-  filter(st)
-  P.load_git(st.all, function() render_list(st) end, true)
-  P.load_languages(st.all, function() render_list(st) end, true)
+  filter(st, true)
+  P.load_git(st.all, function()
+    if not st.closed then render_list(st) end
+  end, true)
+  P.load_languages(st.all, function()
+    if not st.closed then render_list(st) end
+  end, true)
   refresh(st)
 end
 

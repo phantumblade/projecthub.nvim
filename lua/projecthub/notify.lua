@@ -10,13 +10,23 @@ local sound = require("projecthub.sound")
 
 local M = {}
 
+local last_accent = "#E3B341"
+
 --- Colore d'accento dei traguardi. Definito qui e non collegato a un gruppo
 --- del tema, così l'oro resta oro qualunque colorscheme sia in uso.
 function M.set_accent(color)
-  vim.api.nvim_set_hl(0, "ProjectsAchievement", { fg = color or "#E3B341", bold = true })
+  last_accent = color or "#E3B341"
+  vim.api.nvim_set_hl(0, "ProjectsAchievement", { fg = last_accent, bold = true })
 end
 
 M.set_accent()
+
+vim.api.nvim_create_autocmd("ColorScheme", {
+  group = vim.api.nvim_create_augroup("ProjectHubNotifyHl", { clear = true }),
+  callback = function()
+    M.set_accent(last_accent)
+  end,
+})
 
 
 M.themes = {
@@ -80,8 +90,8 @@ function M.notify(title_text, msg_text, theme_name, sound_ev)
   end
   local theme = M.themes[theme_name or "success"] or M.themes.success
   local full_msg = title_text or ""
-  if msg_text and msg_text ~= "" and msg_text ~= title_text then
-    full_msg = title_text .. "\n" .. msg_text
+  if msg_text and msg_text ~= "" and msg_text ~= full_msg then
+    full_msg = (full_msg ~= "") and (full_msg .. "\n" .. msg_text) or msg_text
   end
 
   vim.notify(full_msg, theme.level, {

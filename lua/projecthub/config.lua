@@ -1,13 +1,22 @@
 local M = {}
 
 local SETTINGS_FILE = vim.fn.stdpath("data") .. "/projecthub/settings.json"
+local persisted_cache = nil
 
 local function load_persisted_settings()
-  if vim.fn.filereadable(SETTINGS_FILE) == 0 then return {} end
+  if persisted_cache ~= nil then return persisted_cache end
+  if vim.fn.filereadable(SETTINGS_FILE) == 0 then
+    persisted_cache = {}
+    return persisted_cache
+  end
   local ok, lines = pcall(vim.fn.readfile, SETTINGS_FILE)
-  if not ok or not lines or #lines == 0 then return {} end
+  if not ok or not lines or #lines == 0 then
+    persisted_cache = {}
+    return persisted_cache
+  end
   local ok_json, data = pcall(vim.json.decode, table.concat(lines, "\n"))
-  return (ok_json and type(data) == "table") and data or {}
+  persisted_cache = (ok_json and type(data) == "table") and data or {}
+  return persisted_cache
 end
 
 function M.save_setting(key, val)
@@ -15,12 +24,10 @@ function M.save_setting(key, val)
   vim.fn.mkdir(data_dir, "p")
   local current = load_persisted_settings()
   current[key] = val
-  pcall(vim.fn.writefile, { vim.json.encode(current) }, SETTINGS_FILE)
-end
-
-function M.get_setting(key)
-  local current = load_persisted_settings()
-  return current[key]
+  local ok_enc, encoded = pcall(vim.json.encode, current)
+  if ok_enc and encoded then
+    pcall(vim.fn.writefile, { encoded }, SETTINGS_FILE)
+  end
 end
 
 --- Lingua suggerita dal sistema, se riconosciuta fra quelle tradotte.
@@ -29,9 +36,15 @@ end
 local function detect_system_language()
   local raw = vim.v.lang
   if raw == nil or raw == "" then
-    raw = os.getenv("LC_ALL") or os.getenv("LC_MESSAGES") or os.getenv("LANG") or ""
+    for _, env in ipairs({ "LC_ALL", "LC_MESSAGES", "LANG" }) do
+      local v = os.getenv(env)
+      if v and v ~= "" then
+        raw = v
+        break
+      end
+    end
   end
-  local code = tostring(raw):lower():match("^(%a%a)") or ""
+  local code = tostring(raw or ""):lower():match("^(%a%a)") or ""
   if code == "it" then return "it" end
   return "en"
 end
@@ -189,7 +202,7 @@ function M.setup(opts)
   if persisted.language ~= nil and (not opts or opts.language == nil) then
     merged.language = persisted.language
   end
-  if persisted.sound_enabled ~= nil and (not opts or not opts.sound or opts.sound.enabled == nil) then
+  if persisted.sound_enabled ~= nil and type(merged.sound) == "table" and (not opts or type(opts.sound) ~= "table" or opts.sound.enabled == nil) then
     merged.sound.enabled = (persisted.sound_enabled == true)
   end
 

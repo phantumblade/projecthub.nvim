@@ -19,8 +19,12 @@ function M.setup(opts)
   end
 end
 
+local commands_registered = false
+
 --- Registra i comandi Neovim :ProjectHub, :PH, :PHLang e :PHl.
 function M.register_commands()
+  if commands_registered then return end
+  commands_registered = true
   local open_cmd = function() M.open() end
   pcall(vim.api.nvim_create_user_command, "ProjectHub", open_cmd, { desc = "Open ProjectHub dashboard" })
   pcall(vim.api.nvim_create_user_command, "PH", open_cmd, { desc = "Open ProjectHub dashboard" })
@@ -81,8 +85,8 @@ function M.register_commands()
     elseif arg == "rehearse" or arg == "live" then
       S.rehearse()
     else
-      require("projecthub.notify").notify(
-        "Uso: :PHStars [status|start|stop|toggle|check|demo|rehearse]", nil, "warn", "error")
+      local i18n = require("projecthub.i18n")
+      require("projecthub.notify").notify(i18n.t("stars_usage"), nil, "warn", "error")
     end
   end
 
@@ -114,7 +118,6 @@ end
 
 --- Apre la dashboard dei progetti.
 function M.open()
-  M.register_commands()
   require("projecthub.ui").open()
 end
 
@@ -141,6 +144,11 @@ function M.set_language(lang)
     l = "en"
   elseif l == "ita" or l == "italiano" or l == "it" then
     l = "it"
+  else
+    require("projecthub.notify").notify(
+      require("projecthub.i18n").t("lang_invalid", lang), nil, "warn", "error"
+    )
+    return
   end
 
   local cfg = require("projecthub.config")
@@ -152,8 +160,8 @@ function M.set_language(lang)
   local i18n = require("projecthub.i18n")
   require("projecthub.notify").notify(i18n.t("notify_lang_switched"), nil, "toggle", "toggle")
 
-  local ui = require("projecthub.ui")
-  if ui.is_open and ui.is_open() then
+  local ui = package.loaded["projecthub.ui"]
+  if ui and ui.is_open and ui.is_open() then
     ui.refresh()
   end
 end

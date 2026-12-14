@@ -138,7 +138,9 @@ function M.parse(subject)
   -- verticale e barra obliqua non ne hanno bisogno: non compaiono dentro le
   -- parole composte.
   if not word then
-    word, rest = body:match("^(%a[%w_%-]*)%s+[%-–—]%s+(.*)$")
+    word, rest = body:match("^(%a[%w_%-]*)%s+%-%s+(.*)$")
+    if not word then word, rest = body:match("^(%a[%w_%-]*)%s+–%s+(.*)$") end
+    if not word then word, rest = body:match("^(%a[%w_%-]*)%s+—%s+(.*)$") end
     if not word then word, rest = body:match("^(%a[%w_%-]*)%s*[|/]%s*(.*)$") end
     if word then delimited = true end
   end
