@@ -1472,13 +1472,26 @@ end
 local COMMIT_INFLIGHT = {}
 
 --- Restituisce i commit gia' in cache senza lanciare alcun sottoprocesso.
---- @return table|nil commits, table|nil stats, boolean hit
+--- Se `limit` non e' ancora in cache ma esiste un'altra cache per lo stesso
+--- progetto (es. `100` mentre si sta caricando `1000` col tasto `c`), restituisce
+--- comunque i dati gia' pronti con `exact = false` per evitare flash vuoti.
+--- @return table|nil commits, table|nil stats, boolean exact_hit
 function M.get_cached_commit_details(path, limit)
   limit = limit or 25
   local key = path .. ":" .. tostring(limit)
   local hit = COMMIT_CACHE[key]
   if hit then
     return hit.commits, hit.stats, true
+  end
+  local prefix = path .. ":"
+  local best = nil
+  for k, v in pairs(COMMIT_CACHE) do
+    if k:sub(1, #prefix) == prefix and (not best or #v.commits > #best.commits) then
+      best = v
+    end
+  end
+  if best then
+    return best.commits, best.stats, false
   end
   return nil, nil, false
 end
@@ -1527,12 +1540,12 @@ function M.load_commit_details_async(path, limit, callback, force)
   local steps = {}
   if not cached_authors then
     if LOCAL_GIT_NAME == nil then
-      steps[#steps + 1] = 'printf "\\036USER %s\\n" "$(' .. git_cmd .. ' config user.name 2>/dev/null)"'
+      steps[#steps + 1] = 'printf "\\037USER %s\\n" "$(' .. git_cmd .. ' config user.name 2>/dev/null)"'
     end
-    steps[#steps + 1] = 'printf "\\036AUTHORS\\n"'
+    steps[#steps + 1] = 'printf "\\037AUTHORS\\n"'
     steps[#steps + 1] = git_cmd .. " -C " .. q .. " shortlog -sn --no-merges HEAD 2>/dev/null"
   end
-  steps[#steps + 1] = 'printf "\\036COMMITS\\n"'
+  steps[#steps + 1] = 'printf "\\037COMMITS\\n"'
   steps[#steps + 1] = string.format("%s -C %s log HEAD -n %d --pretty=format:\"%%h%%x1f%%cr%%x1f%%an%%x1f%%s\" 2>/dev/null", git_cmd, q, limit)
 
   local out = {}
@@ -1547,12 +1560,12 @@ function M.load_commit_details_async(path, limit, callback, force)
       local author_lines = {}
       local commit_lines = {}
       for _, line in ipairs(out) do
-        local u = line:match("^\036USER%s*(.*)$")
+        local u = line:match("^\031USER%s*(.*)$")
         if u then
           LOCAL_GIT_NAME = vim.trim(u):lower():gsub("[%s%-_%.]", "")
-        elseif line == "\036AUTHORS" then
+        elseif line == "\031AUTHORS" then
           section = "authors"
-        elseif line == "\036COMMITS" then
+        elseif line == "\031COMMITS" then
           section = "commits"
         elseif section == "authors" and line ~= "" then
           author_lines[#author_lines + 1] = line
