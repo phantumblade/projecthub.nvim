@@ -1354,8 +1354,16 @@ render_inspector = function(st)
 
   local note = P.get_note(p.path)
   local limit = st.commit_limit or 100
-  local commits, author_stats = P.get_commit_details(p.path, limit)
-  if #commits == 0 then
+  local commits, author_stats, commits_ready = P.get_cached_commit_details(p.path, limit)
+  if not commits_ready then
+    commits, author_stats = {}, {}
+    local target_path = p.path
+    P.load_commit_details_async(target_path, limit, function()
+      if not st.closed and (st.view_mode or "inspector") == "inspector" and st.items[st.sel] and st.items[st.sel].path == target_path then
+        render_inspector(st)
+      end
+    end)
+  elseif #commits == 0 then
     st.show_all_commits = false
   end
 

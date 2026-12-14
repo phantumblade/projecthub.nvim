@@ -1001,7 +1001,9 @@ function M.list(refresh)
       local vol_info = M.get_volume_info(candidate_path)
       local cached = disk_cache[candidate_path] or {}
 
-      if vol_info.is_external or cached.is_external then
+      local mp = vol_info.mount_point or cached.mount_point
+      local drive_is_mounted = mp and vim.fn.isdirectory(mp) == 1
+      if (vol_info.is_external or cached.is_external) and not drive_is_mounted then
         local v_name = vol_info.volume_name or cached.volume_name or "SSD"
         local p_name = cached.name or vim.fn.fnamemodify(candidate_path, ":t")
         local p_type = cached.type or "SSD"
@@ -1464,6 +1466,206 @@ end
 function M.expire_gh_cache()
   for _, v in pairs(GH_CACHE) do
     if type(v) == "table" then v.fetched_at = 0 end
+  end
+end
+
+local COMMIT_INFLIGHT = {}
+
+--- Restituisce i commit gia' in cache senza lanciare alcun sottoprocesso.
+--- @return table|nil commits, table|nil stats, boolean hit
+function M.get_cached_commit_details(path, limit)
+  limit = limit or 25
+  local key = path .. ":" .. tostring(limit)
+  local hit = COMMIT_CACHE[key]
+  if hit then
+    return hit.commits, hit.stats, true
+  end
+  return nil, nil, false
+end
+
+--- Carica autori e commit in background con un solo processo asincrono,
+--- evitando lo stutter da 50-150ms di `io.popen` ad ogni spostamento `j`/`k`.
+function M.load_commit_details_async(path, limit, callback, force)
+  limit = limit or 25
+  local key = path .. ":" .. tostring(limit)
+  if not force and COMMIT_CACHE[key] then
+    if callback then vim.schedule(callback) end
+    return
+  end
+  if COMMIT_INFLIGHT[key] then
+    if callback then
+      COMMIT_INFLIGHT[key][#COMMIT_INFLIGHT[key] + 1] = callback
+    end
+    return
+  end
+  COMMIT_INFLIGHT[key] = callback and { callback } or {}
+
+  local function finish_all()
+    local cbs = COMMIT_INFLIGHT[key] or {}
+    COMMIT_INFLIGHT[key] = nil
+    for _, cb in ipairs(cbs) do
+      vim.schedule(cb)
+    end
+  end
+
+  local repo = M.git_root(path)
+  if not repo then
+    COMMIT_CACHE[key] = { commits = {}, stats = {} }
+    finish_all()
+    return
+  end
+
+  local git_cmd = git.shell_command()
+  if not git_cmd then
+    git.notify_unavailable()
+    finish_all()
+    return
+  end
+
+  local cached_authors = (not force) and AUTHORS_CACHE[path] or nil
+  local q = vim.fn.shellescape(repo)
+  local steps = {}
+  if not cached_authors then
+    if LOCAL_GIT_NAME == nil then
+      steps[#steps + 1] = 'printf "\\036USER %s\\n" "$(' .. git_cmd .. ' config user.name 2>/dev/null)"'
+    end
+    steps[#steps + 1] = 'printf "\\036AUTHORS\\n"'
+    steps[#steps + 1] = git_cmd .. " -C " .. q .. " shortlog -sn --no-merges HEAD 2>/dev/null"
+  end
+  steps[#steps + 1] = 'printf "\\036COMMITS\\n"'
+  steps[#steps + 1] = string.format("%s -C %s log HEAD -n %d --pretty=format:\"%%h%%x1f%%cr%%x1f%%an%%x1f%%s\" 2>/dev/null", git_cmd, q, limit)
+
+  local out = {}
+  local jid = vim.fn.jobstart({ "sh", "-c", table.concat(steps, "; ") }, {
+    stdout_buffered = true,
+    on_stdout = function(_, data)
+      if data then out = data end
+    end,
+    on_stderr = function() end,
+    on_exit = function()
+      local section = nil
+      local author_lines = {}
+      local commit_lines = {}
+      for _, line in ipairs(out) do
+        local u = line:match("^\036USER%s*(.*)$")
+        if u then
+          LOCAL_GIT_NAME = vim.trim(u):lower():gsub("[%s%-_%.]", "")
+        elseif line == "\036AUTHORS" then
+          section = "authors"
+        elseif line == "\036COMMITS" then
+          section = "commits"
+        elseif section == "authors" and line ~= "" then
+          author_lines[#author_lines + 1] = line
+        elseif section == "commits" and line ~= "" then
+          commit_lines[#commit_lines + 1] = line
+        end
+      end
+
+      local author_stats, owners_set, me_set
+      if cached_authors then
+        author_stats, owners_set, me_set = cached_authors.stats, cached_authors.owners, cached_authors.me
+      else
+        local gh_meta = M.get_github_meta(path)
+        local repo_owner_raw = (gh_meta and gh_meta.owner) and gh_meta.owner or ""
+        local repo_owner_clean = repo_owner_raw:lower():gsub("[%s%-_%.]", "")
+        local me_owners = M.me and M.me.owners or {}
+        local is_my_repo = (repo_owner_clean == "")
+        if not is_my_repo then
+          for _, o in ipairs(me_owners) do
+            if o:lower():gsub("[%s%-_%.]", "") == repo_owner_clean then
+              is_my_repo = true
+              break
+            end
+          end
+        end
+        local local_git_name = LOCAL_GIT_NAME or ""
+        author_stats, owners_set, me_set = {}, {}, {}
+
+        for _, line in ipairs(author_lines) do
+          local count, name = line:match("^%s*(%d+)%s+(.+)$")
+          if count and name then
+            local c_name = vim.trim(name)
+            local c_clean = c_name:lower():gsub("[%s%-_%.]", "")
+            local is_me = false
+            if local_git_name ~= "" and c_clean ~= "" and (c_clean == local_git_name or c_clean:find(local_git_name, 1, true)) then
+              is_me = true
+            elseif c_clean ~= "" then
+              for _, o in ipairs(me_owners) do
+                local o_clean = o:lower():gsub("[%s%-_%.]", "")
+                if o_clean ~= "" and (c_clean == o_clean or c_clean:find(o_clean, 1, true) or o_clean:find(c_clean, 1, true)) then
+                  is_me = true
+                  break
+                end
+              end
+            end
+            if is_me then me_set[c_clean] = true end
+            author_stats[#author_stats + 1] = {
+              name = c_name,
+              count = tonumber(count) or 0,
+              is_owner = false,
+              is_me = is_me,
+              kind = M.classify_author(c_name),
+            }
+          end
+        end
+
+        if #author_stats > 0 then
+          local matched_remote_owner = false
+          if repo_owner_clean ~= "" then
+            for _, ast in ipairs(author_stats) do
+              local c_clean = ast.name:lower():gsub("[%s%-_%.]", "")
+              if c_clean ~= "" and (c_clean == repo_owner_clean or c_clean:find(repo_owner_clean, 1, true) or repo_owner_clean:find(c_clean, 1, true)) then
+                ast.is_owner = true
+                owners_set[c_clean] = true
+                matched_remote_owner = true
+              end
+            end
+          end
+          local matched_me = false
+          if is_my_repo then
+            for _, ast in ipairs(author_stats) do
+              if ast.is_me then
+                ast.is_owner = true
+                owners_set[ast.name:lower():gsub("[%s%-_%.]", "")] = true
+                matched_me = true
+              end
+            end
+          end
+          if not matched_remote_owner and not matched_me then
+            author_stats[1].is_owner = true
+            owners_set[author_stats[1].name:lower():gsub("[%s%-_%.]", "")] = true
+          end
+        end
+        AUTHORS_CACHE[path] = { stats = author_stats, owners = owners_set, me = me_set }
+      end
+
+      local show_author = #author_stats > 1
+      local commits = {}
+      for _, line in ipairs(commit_lines) do
+        local hash, age, author, subject = line:match("^([^\031]+)\031([^\031]+)\031([^\031]*)\031(.*)$")
+        if hash and age then
+          local a_trim = vim.trim(author or "")
+          local a_clean = a_trim:lower():gsub("[%s%-_%.]", "")
+          commits[#commits + 1] = {
+            hash = hash,
+            age = age,
+            author = a_trim,
+            subject = subject or "",
+            show_author = show_author,
+            is_owner = owners_set[a_clean] or false,
+            is_me = me_set[a_clean] or false,
+            kind = M.classify_author(a_trim),
+          }
+        end
+      end
+
+      COMMIT_CACHE[key] = { commits = commits, stats = author_stats }
+      finish_all()
+    end,
+  })
+
+  if not jid or jid <= 0 then
+    finish_all()
   end
 end
 
@@ -2516,7 +2718,53 @@ function M.calc_loc_async(item, on_done)
     finish()
   end
 
-  vim.defer_fn(step, 5)
+  local function start_filesystem_walk()
+    dir_stack = { { dir = path, depth = 0 } }
+    vim.defer_fn(step, 5)
+  end
+
+  -- Fast path per repository Git: `git ls-files -z` restituisce in <5ms i
+  -- file realmente tracciati rispettando `.gitignore` (evitando di scansionare
+  -- decine di GB di dataset/cache/var ignorati da Git).
+  local repo = M.git_root(path)
+  local git_exe = repo and git.executable() or nil
+  if repo and git_exe then
+    dir_stack = {}
+    local out_lines = {}
+    local jid = vim.fn.jobstart({ git_exe, "-C", repo, "-c", "core.quotepath=false", "ls-files" }, {
+      stdout_buffered = true,
+      on_stdout = function(_, data)
+        if data then out_lines = data end
+      end,
+      on_stderr = function() end,
+      on_exit = function(_, code)
+        if code == 0 and #out_lines > 0 then
+          for _, rel in ipairs(out_lines) do
+            if rel ~= "" then
+              local fname = rel:match("([^/]+)$") or rel
+              if not M.is_ignored(fname) then
+                local ext = fname:match("%.([^%.]+)$")
+                if not (ext and BINARY_EXTS[ext:lower()]) then
+                  fq_len = fq_len + 1
+                  file_queue[fq_len] = repo .. "/" .. rel
+                end
+              end
+            end
+          end
+        end
+        if fq_len > 0 then
+          vim.defer_fn(step, 5)
+        else
+          start_filesystem_walk()
+        end
+      end,
+    })
+    if not jid or jid <= 0 then
+      start_filesystem_walk()
+    end
+  else
+    start_filesystem_walk()
+  end
 end
 
 
